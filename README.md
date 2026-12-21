@@ -1,0 +1,30 @@
+# Niko Kadi (multiplayer)
+
+    npm install
+    npm start          # http://localhost:3000
+    npm test           # rules tests (node test.js)
+
+Layout: `server.js` (rooms + sockets), `game.js` (all rules, no networking), `public/` (the only folder served to browsers).
+
+## Rules as implemented
+- Match the **trend** (suit) or the rank of the top card. Same-rank cards can be played together (tap Multi-select, then the cards in the order you want).
+- **No hints.** The game never tells you what to play. A wrong move is simply punished: you pick 1 card and your turn ends (under an attack you also pick the whole attack).
+- **Attack cards (2, 3, Joker)**: to START an attack the card must be the same **colour** as the last played card (red or black; Jokers have a colour too, and a Joker on top counts with its own colour). 2 = pick 2, 3 = pick 3, Joker = pick 5. Once an attack is running, **any attack card of any colour or kind** can be stacked (amounts add up).
+- **Ace**: cancels an attack (trend becomes the Ace's own suit) or, in normal play, lets you choose the new trend. The **Ace of Spades** (double demand) cancels an attack AND lets you choose the trend.
+- **King**: reverses direction (or kicks an attack back), so the previous player goes again. **J** jumps the next player.
+- **Q / 8** are question cards and count as the SAME kind (like same rank): a question card can go on the trend, or on any other question card, e.g. a Q♦ on an 8♥. Stack them in any mix, then give an answer (4,5,6,7,9,10) of the suit of the LAST question card. With no answer you drop the card, pick 1 card and the next player plays.
+- **Winning a round**: call "Niko Kadi" while you hold at least one winning card (4, 5, 6, 7, 9 or 10, or a Q/8 with its answer). Other cards (A, 2, 3, 8, J, K, Q, Joker) are supporting cards: they can help you get there (for example an Ace to change the trend, or two Jacks to skip players and get the turn back) but you can never finish on them. In a *later* turn, play your last cards as a winning move (the first one matching the trend). The call is dropped if you no longer hold a winning card.
+- **Opposing a win**: every time someone drops their winning cards the game pauses and the NEXT player gets a turn (so nobody can tell whether they hold an Ace). They select an Ace in their hand and press Play Card to oppose: the win is cancelled, the trend becomes that Ace's suit and the game continues. Pick Card (free) lets the win stand; any other card is a wrong move and the win stands.
+- **Double demand (A♠)**: after calling Niko Kadi, play A♠ + your winning card(s). You win unless an opponent holds the demanded card (they drop it: you can't win and play continues) or counters with another Ace (you must then demand a different, unplayed card).
+- **Rounds**: whoever wins a round stays in; the player(s) with the **most cards** are out, then a new round is dealt. Last player left wins the game.
+- **After a game**: everyone chooses Play again or Leave game. A new game starts when all players still in the room choose Play again.
+- **More than 11 cards = out** immediately; the others carry on. Players who are out can keep watching.
+
+Tweak `WRONG_PLAY_PENALTY`, `OPPOSED_WIN_PENALTY` and `DOUBLE_DEMAND_PENALTY` (cards the demander picks when a demand is met; 0 by default) at the top of `game.js`.
+
+## Sound
+All sounds are generated in the browser (Web Audio), so there are no audio files. A calm theme plays in the menu and lobby and a
+tenser one during the game; there are sound effects for playing cards, attacks (a heavier hit when YOU are the target), picking
+cards, cancelling or kicking back an attack, jumps, question cards, aces, wrong moves, Niko Kadi, double demand, opposing a win,
+round wins, being knocked out, winning and losing, plus a soft ping when it becomes your turn. The ♫ and 🔊 buttons switch the
+music and the effects on and off (remembered between visits). Browsers only allow sound after the first click or tap.

@@ -1,0 +1,304 @@
+
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Niko Kadi - Private Card Rooms</title>
+
+    <link rel="stylesheet" href="style.css">
+
+    <script src="/socket.io/socket.io.js"></script>
+    <script src="audio.js" defer></script>
+    <script src="script.js" defer></script>
+</head>
+<body>
+    <div class="sound-controls floating">
+        <button type="button" class="sound-btn" data-sound="music" title="Music on/off" aria-label="Music on/off">&#9835;</button>
+        <button type="button" class="sound-btn" data-sound="sfx" title="Sound effects on/off" aria-label="Sound effects on/off">&#128266;</button>
+    </div>
+
+
+    <main class="app-container">
+
+        <header class="main-header">
+            <h1>NIKO KADI</h1>
+            <p>Play your game. Challenge your friends.</p>
+        </header>
+
+        <section class="room-menu">
+
+            <div class="room-option">
+                <h2>Create a Room</h2>
+                <p>Start a private game with your friends.</p>
+                <button id="create-room-btn">Create Room</button>
+            </div>
+
+            <div class="room-option">
+                <h2>Enter Code</h2>
+                <p>Join your friends using an 8-digit code.</p>
+                <button id="open-join-btn">Enter Code</button>
+            </div>
+
+        </section>
+        <!-- LOBBY SCREEN -->
+        <section class="lobby-screen" id="lobby-screen">
+
+            <header class="lobby-header">
+               <h2>GAME LOBBY</h2>
+               <p>Waiting for players to join...</p>
+            </header>
+
+            <div class="lobby-room-info">
+
+               <div>
+                  <p>ROOM CODE</p>
+                  <h2 id="lobby-room-code">00000000</h2>
+                  <button id="lobby-copy-code">Copy Code</button>
+               </div>
+
+               <div>
+                   <p>PLAYERS</p>
+                   <h2 id="lobby-player-count">1/4</h2>
+               </div>
+
+            </div>
+
+            <div class="lobby-players-container">
+
+                <h3>Players in Room</h3>
+
+                <div id="lobby-players-list">
+                    <!-- Player entries will appear here -->
+                </div>
+                
+                <!-- ===============================
+                     STARTING CARD VOTE
+                ================================ -->
+
+                <div class="starting-card-vote" id="starting-card-vote">
+
+                    <h3>Choose Starting Cards</h3>
+
+                    <p>All players must agree on the number of cards.</p>
+
+                    <div class="card-vote-options">
+
+                       <button class="card-vote-btn" data-cards="3">3 Cards</button>
+
+                       <button class="card-vote-btn" data-cards="4">4 Cards</button>
+
+                       <button class="card-vote-btn" data-cards="5">5 Cards</button>
+
+                       <button class="card-vote-btn" data-cards="6">6 Cards</button>
+
+                    </div>
+
+                    <p id="card-vote-status">
+                         Waiting for all players to choose...
+                    </p>
+
+                </div>
+
+            </div>
+
+            <div class="lobby-status">
+               <p id="lobby-status-message">
+                   Waiting for more players...
+               </p>
+            </div>
+
+            <button id="leave-lobby-btn">Leave Room</button>
+
+        </section>
+
+        <!-- ===============================
+              GAME TABLE
+        ================================ -->
+
+        <section class="game-screen" id="game-screen">
+
+            <!-- GAME HEADER -->
+            <header class="game-header">
+
+                <div class="game-title">
+                   <h2>NIKO KADI</h2>
+                   <p>PRIVATE GAME</p>
+                </div>
+
+                <div class="game-round">
+                   <span>ROUND</span>
+                   <strong id="round-number">1</strong>
+                </div>
+
+                <div class="game-header-right">
+                    <div class="sound-controls">
+                    <button type="button" class="sound-btn" data-sound="music" title="Music on/off" aria-label="Music on/off">&#9835;</button>
+                    <button type="button" class="sound-btn" data-sound="sfx" title="Sound effects on/off" aria-label="Sound effects on/off">&#128266;</button>
+                    </div>
+                    <button id="leave-game-btn">Leave Game</button>
+                </div>
+
+            </header>
+
+
+            <!-- GAME TABLE -->
+            <div class="game-table">
+
+            <!-- OPPONENT AREA -->
+          <div class="opponents-area" id="opponents-area">
+
+               <!-- Opponent positions will be generated dynamically -->
+
+          </div>
+
+
+          <!-- CENTRE PLAYING AREA -->
+          <div class="table-center">
+
+              <div class="current-trend">
+                  <span>CURRENT TREND</span>
+                  <h3 id="current-trend">♥ HEARTS</h3>
+              </div>
+
+              <div class="card-play-area">
+
+                  <div class="draw-pile">
+                       <span>DRAW DECK</span>
+                       <div class="playing-card card-back">
+                          <div class="card-back-pattern"></div>
+                       </div>
+                   </div>
+
+                   <div class="discard-pile">
+                       <span>PLAYED CARD</span>
+                       <small id="discard-count">1 CARD</small>
+                       <div class="playing-card red-card" id="top-played-card">
+                           <span class="card-corner top-corner">7<br>♥</span>
+                           <span class="card-symbol">♥</span>
+                           <span class="card-corner bottom-corner">7<br>♥</span>
+                       </div>
+                   </div>
+
+              </div>
+
+              <div class="turn-indicator" id="turn-indicator">
+                   Waiting for game to begin...
+              </div>
+
+              <div class="game-activity" id="game-activity">
+                   GAME IS READY — Waiting for the first move.
+              </div>
+
+           </div>
+
+
+         <!-- YOUR HAND -->
+         <div class="your-hand-area">
+
+              <div class="player-hand" id="player-hand">
+              </div>
+
+              <div class="your-card-count" id="your-card-count">
+                   0 CARDS
+              </div>
+
+         </div>
+
+           
+
+                 <!-- PLAYER CONTROLS -->
+            <div class="game-controls">
+                <button id="pick-card-btn">Pick Card</button>
+                <button id="multi-select-btn">Multi-select</button>
+                <button id="play-card-btn">Play Card</button>
+                <button id="niko-kadi-btn">Niko Kadi</button>
+            </div>
+
+        </div>
+
+        </section>
+
+
+
+    </main>
+
+    <!-- GAME PROMPTS (suit choice, double demand, game over) -->
+    <div class="modal action-modal" id="action-modal">
+        <div class="modal-content" id="action-modal-content"></div>
+    </div>
+
+    <!-- CREATE ROOM WINDOW -->
+    <div class="modal" id="create-modal">
+        <div class="modal-content">
+
+            <button class="close-modal" data-close="create-modal">&times;</button>
+
+            <h2>Your Private Room</h2>
+            <p>Share this code with your friends.</p>
+
+            <div class="room-code-display">
+                <h3 id="generated-room-code"></h3>
+                <button id="copy-room-code">Copy Code</button>
+            </div>
+
+            <label for="create-username">Choose your username</label>
+            <input
+                type="text"
+                id="create-username"
+                placeholder="Enter your username"
+                maxlength="20"
+                autocomplete="off"
+            >
+            <label for="room-capacity">Required players</label>
+            <select id="room-capacity">
+                 <option value="2">2 Players</option>
+                 <option value="3">3 Players</option>
+                 <option value="4" selected>4 Players</option>
+                 <option value="5">5 Players</option>
+                 <option value="6">6 Players</option>
+            </select>
+
+            <button id="enter-lobby-btn">Enter Lobby</button>
+
+            <p id="create-room-message" class="modal-message"></p>
+
+        </div>
+    </div>
+
+    <!-- JOIN ROOM WINDOW -->
+    <div class="modal" id="join-modal">
+        <div class="modal-content">
+
+            <button class="close-modal" data-close="join-modal">&times;</button>
+
+            <h2>Join a Private Room</h2>
+
+            <label for="join-room-code">Room Code</label>
+            <input
+                type="text"
+                id="join-room-code"
+                placeholder="Enter 8-digit code"
+                maxlength="8"
+                inputmode="numeric"
+                autocomplete="off"
+            >
+
+            <label for="join-username">Choose your username</label>
+            <input
+                type="text"
+                id="join-username"
+                placeholder="Enter your username"
+                maxlength="20"
+                autocomplete="off"
+            >
+
+            <button id="join-room-btn">Join Room</button>
+
+            <p id="join-room-message" class="modal-message"></p>
+
+        </div>
+    </div>
+
+</body>
+</html>

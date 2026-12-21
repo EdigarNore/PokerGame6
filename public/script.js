@@ -1,0 +1,1345 @@
+
+// ===============================
+// SERVER CONNECTION
+// ===============================
+
+const socket = io();
+
+let activeRoom = null;
+let myUsername = "";
+
+
+// ===============================
+// HTML ELEMENTS
+// ===============================
+
+
+// Starting card voting elements
+const startingCardVote = document.getElementById("starting-card-vote");
+const cardVoteStatus = document.getElementById("card-vote-status");
+const cardVoteButtons = document.querySelectorAll(".card-vote-btn");
+
+const createRoomBtn = document.getElementById("create-room-btn");
+const openJoinBtn = document.getElementById("open-join-btn");
+
+const createModal = document.getElementById("create-modal");
+const joinModal = document.getElementById("join-modal");
+
+const generatedRoomCode = document.getElementById("generated-room-code");
+
+const copyRoomCodeBtn = document.getElementById("copy-room-code");
+
+const createUsername = document.getElementById("create-username");
+const joinUsername = document.getElementById("join-username");
+
+const joinRoomCode = document.getElementById("join-room-code");
+const roomCapacity = document.getElementById("room-capacity");
+
+const enterLobbyBtn = document.getElementById("enter-lobby-btn");
+const joinRoomBtn = document.getElementById("join-room-btn");
+
+const createRoomMessage = document.getElementById("create-room-message");
+const joinRoomMessage = document.getElementById("join-room-message");
+
+const lobbyScreen = document.getElementById("lobby-screen");
+const roomMenu = document.querySelector(".room-menu");
+
+const lobbyRoomCode = document.getElementById("lobby-room-code");
+const lobbyPlayerCount = document.getElementById("lobby-player-count");
+const lobbyPlayersList = document.getElementById("lobby-players-list");
+const lobbyStatusMessage = document.getElementById("lobby-status-message");
+
+const lobbyCopyCodeBtn = document.getElementById("lobby-copy-code");
+const leaveLobbyBtn = document.getElementById("leave-lobby-btn");
+
+// GAME SCREEN ELEMENTS
+
+const gameScreen = document.getElementById("game-screen");
+
+
+const currentTrendDisplay = document.getElementById("current-trend");
+const topPlayedCard = document.getElementById("top-played-card");
+
+const playerHand = document.getElementById("player-hand");
+
+let selectedCards = [];
+let multiSelectMode = false;
+const yourCardCount = document.getElementById("your-card-count");
+
+const opponentsArea = document.getElementById("opponents-area");
+const turnIndicator = document.getElementById("turn-indicator");
+const gameActivity = document.getElementById("game-activity");
+const playCardButton = document.getElementById("play-card-btn");
+
+const pickCardButton = document.getElementById("pick-card-btn");
+const multiSelectButton = document.getElementById("multi-select-btn");
+const drawPileElement = document.querySelector(".draw-pile");
+const discardCountDisplay = document.getElementById("discard-count");
+
+let lastDrawPileCount = null;
+
+const nikoKadiButton = document.getElementById("niko-kadi-btn");
+const leaveGameButton = document.getElementById("leave-game-btn");
+const actionModal = document.getElementById("action-modal");
+const actionModalContent = document.getElementById("action-modal-content");
+
+const SUIT_SYMBOLS = { Hearts: "♥", Spades: "♠", Diamonds: "♦", Flowers: "♣" };
+const RANK_ORDER = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"];
+let myHand = [];
+let latestGame = null;
+let turnNotificationTimer;
+let iAmOut = false;
+const roundNumberDisplay = document.getElementById("round-number");
+
+// ===============================
+// CONNECTION STATUS
+// ===============================
+
+socket.on("connect", function() {
+});
+
+socket.on("disconnect", function() {
+    lobbyStatusMessage.textContent =
+        "Connection lost. Please reconnect to the server.";
+});
+
+
+// ===============================
+// OPEN AND CLOSE WINDOWS
+// ===============================
+
+function openModal(modal) {
+    modal.classList.add("active");
+}
+
+function closeModal(modal) {
+    modal.classList.remove("active");
+}
+
+
+// ===============================
+// DISPLAY LOBBY
+// ===============================
+
+function showLobby() {
+
+    roomMenu.style.display = "none";
+
+    lobbyScreen.classList.add("active");
+
+    closeModal(createModal);
+    closeModal(joinModal);
+
+    updateLobby();
+}
+
+function showGame() {
+
+    KadiAudio.music("game");
+
+    lobbyScreen.classList.remove("active");
+
+    document.body.classList.add("in-game");
+    gameScreen.classList.add("active");
+
+}
+
+
+// ===============================
+// UPDATE LOBBY
+// ===============================
+function updateLobby() {
+
+    if (activeRoom === null) {
+        return;
+    }
+
+    lobbyRoomCode.textContent = activeRoom.code;
+
+    lobbyPlayerCount.textContent =
+        activeRoom.players.length + "/" + activeRoom.capacity;
+
+    lobbyPlayersList.innerHTML = "";
+
+    for (let i = 0; i < activeRoom.capacity; i++) {
+
+        const player = activeRoom.players[i];
+
+        const playerElement = document.createElement("div");
+        playerElement.className = "lobby-player";
+
+        const avatar = document.createElement("div");
+        avatar.className = "lobby-player-avatar";
+
+        const name = document.createElement("span");
+        name.className = "lobby-player-name";
+
+        if (player) {
+
+            avatar.textContent =
+                player.username.charAt(0).toUpperCase();
+
+            name.textContent = player.username;
+
+        } else {
+
+            playerElement.classList.add("waiting");
+
+            avatar.textContent = "?";
+            name.textContent = "Waiting for player...";
+
+        }
+
+        playerElement.appendChild(avatar);
+        playerElement.appendChild(name);
+
+        lobbyPlayersList.appendChild(playerElement);
+
+    }
+
+
+    // STARTING-CARD VOTING (every player in a full room)
+
+    if (activeRoom.players.length === activeRoom.capacity) {
+
+        startingCardVote.style.display = "block";
+
+        const players = activeRoom.players;
+
+        const myPlayer = players.find(function(player) {
+            return player.username === myUsername;
+        });
+
+        const myVote = myPlayer ? myPlayer.startingCardVote : null;
+
+        // Highlight your selected vote
+        cardVoteButtons.forEach(function(button) {
+
+            const selected =
+                Number(button.dataset.cards) === myVote;
+
+            button.classList.toggle("selected", selected);
+
+        });
+
+        const votes = players.map(function(player) {
+            return player.startingCardVote;
+        });
+        if (votes.every(function(v) { return v && v === votes[0]; })) {
+
+            cardVoteStatus.textContent =
+                "Everyone agreed on " + votes[0] + " cards. Starting...";
+
+        } else {
+
+            const playerMessages = players.map(function(player) {
+
+               const playerName =
+                    player.username === myUsername ? "You" : player.username;
+
+                const choice = player.startingCardVote
+                    ? player.startingCardVote + " cards"
+                    : "Not chosen yet";
+
+                return playerName + ": " + choice;
+
+            });
+
+            cardVoteStatus.textContent =
+                playerMessages.join(" | ") + " — Waiting for agreement.";
+
+        }
+       
+    } else {
+
+        startingCardVote.style.display = "none";
+
+    }
+
+
+    // GENERAL LOBBY STATUS
+
+    if (activeRoom.players.length === activeRoom.capacity) {
+
+        lobbyStatusMessage.textContent =
+            "All players have joined!";
+
+    } else {
+
+        lobbyStatusMessage.textContent =
+            "Waiting for players to join...";
+
+    }
+
+}
+
+
+// ===============================
+// RECEIVE LIVE ROOM UPDATES
+// ===============================
+
+function cardIsRed(card) {
+    return card.suit === "Hearts" || card.suit === "Diamonds" || card.color === "Red";
+}
+
+function cardCorner(card) {
+    return card.rank === "JOKER" ? "JOKER" : card.rank + " " + SUIT_SYMBOLS[card.suit];
+}
+
+function toggleSelect(id) {
+    KadiAudio.sfx("select");
+    const index = selectedCards.indexOf(id);
+    if (multiSelectMode) {
+        if (index !== -1) { selectedCards.splice(index, 1); } else { selectedCards.push(id); }
+    } else {
+        selectedCards = (index !== -1 && selectedCards.length === 1) ? [] : [id];
+    }
+    refreshSelection();
+}
+
+function refreshSelection() {
+    playerHand.querySelectorAll(".playing-card").forEach(function(element) {
+        const index = selectedCards.indexOf(element.dataset.id);
+        element.classList.toggle("selected", index !== -1);
+        element.querySelector(".selection-number").textContent = index === -1 ? "" : String(index + 1);
+    });
+    arrangePlayerHand();
+}
+
+function clearSelection() {
+    selectedCards = [];
+    multiSelectMode = false;
+    multiSelectButton.classList.remove("active");
+    refreshSelection();
+}
+
+function renderPlayerHand(hand) {
+
+    playerHand.innerHTML = "";
+
+    // Forget selections for cards that left the hand
+    selectedCards = selectedCards.filter(function(id) {
+        return hand.some(function(card) { return card.id === id; });
+    });
+
+    hand.forEach(function(card) {
+
+        const cardElement = document.createElement("div");
+        cardElement.className = "playing-card " + (cardIsRed(card) ? "red-card" : "black-card");
+        cardElement.dataset.id = card.id;
+
+        const selectionNumber = document.createElement("span");
+        selectionNumber.className = "selection-number";
+        cardElement.appendChild(selectionNumber);
+
+        const symbol = card.rank === "JOKER" ? "★" : SUIT_SYMBOLS[card.suit];
+
+        const topCorner = document.createElement("span");
+        topCorner.className = "card-corner top-corner";
+        topCorner.textContent = cardCorner(card);
+
+        const centerSymbol = document.createElement("span");
+        centerSymbol.className = "card-symbol";
+        centerSymbol.textContent = symbol;
+
+        const bottomCorner = document.createElement("span");
+        bottomCorner.className = "card-corner bottom-corner";
+        bottomCorner.textContent = cardCorner(card);
+
+        cardElement.appendChild(topCorner);
+        cardElement.appendChild(centerSymbol);
+        cardElement.appendChild(bottomCorner);
+
+        cardElement.addEventListener("click", function() { toggleSelect(card.id); });
+
+        playerHand.appendChild(cardElement);
+    });
+
+    refreshSelection();
+}
+
+function arrangePlayerHand() {
+
+    const cards = playerHand.querySelectorAll(".playing-card");
+    const cardCount = cards.length;
+
+    if (cardCount === 0) return;
+
+    const cardWidth = cards[0].offsetWidth || 70;
+    const cardHeight = cards[0].offsetHeight || 100;
+    const selectedCount = selectedCards.length;
+
+    // Overlap the cards just enough for the whole hand to fit the screen width.
+    const available = playerHand.clientWidth || window.innerWidth;
+    const comfortableStep = cardWidth * 0.55;
+    const fittingStep = cardCount > 1 ? (available - cardWidth - 8) / (cardCount - 1) : comfortableStep;
+    const step = Math.max(cardWidth * 0.22, Math.min(comfortableStep, fittingStep));
+
+    cards.forEach(function(card, index) {
+        card.style.marginLeft = index === 0 ? "0px" : (step - cardWidth) + "px";
+        card.style.transform = "none";
+    });
+
+    cards.forEach(function(card, index) {
+
+        const currentCenter = card.offsetLeft + card.offsetWidth / 2;
+        const distance = index - (cardCount - 1) / 2;
+
+        const normalizedDistance = cardCount === 1
+            ? 0
+            : distance / ((cardCount - 1) / 2);
+
+        // Gentle fan that stays inside the hand area
+        const verticalOffset = Math.pow(normalizedDistance, 2) * cardHeight * 0.07;
+
+        const selectedIndex = selectedCards.indexOf(card.dataset.id);
+        const isSelected = selectedIndex !== -1;
+
+        let horizontalOffset = 0;
+        let lift = 0;
+        let angle = normalizedDistance * 10;
+
+        if (isSelected) {
+
+            // Group selected cards around the centre of the hand, raised towards the table.
+            const selectedSpacing = cardWidth * 0.36;
+            const targetCenter =
+                playerHand.clientWidth / 2 +
+                (selectedIndex - (selectedCount - 1) / 2) * selectedSpacing;
+
+            horizontalOffset = targetCenter - currentCenter;
+            lift = cardHeight * 0.42;
+            angle = (selectedIndex - (selectedCount - 1) / 2) * 5;
+        }
+
+        card.style.transform =
+            "translate(" + horizontalOffset + "px, " +
+            (verticalOffset - lift) + "px) rotate(" + angle + "deg)";
+
+        // Later selections appear above earlier selections.
+        card.style.zIndex = isSelected
+            ? String(100 + selectedIndex)
+            : String(index + 1);
+
+        card.style.transformOrigin = "bottom center";
+    });
+
+}
+
+
+function renderOpponents(players, currentPlayer) {
+
+    opponentsArea.innerHTML = "";
+
+    // Seat order starting with the player after me, so the table reads the same for everyone:
+    // me at the bottom, then clockwise: left, top, right.
+    const myIndex = players.findIndex(function(player) {
+        return player.username === myUsername;
+    });
+
+    const opponents = myIndex === -1
+        ? players.slice()
+        : players.slice(myIndex + 1).concat(players.slice(0, myIndex));
+
+    const positions = {
+        1: ["top-center"],
+        2: ["top-left", "top-right"],
+        3: ["left", "top-center", "right"],
+        4: ["left", "top-left", "top-right", "right"],
+        5: ["left", "top-left", "top-center", "top-right", "right"]
+    };
+
+    opponentsArea.classList.toggle("crowded", opponents.length === 5);
+    gameScreen.classList.toggle("has-sides", opponents.length >= 3);
+
+    opponents.forEach(function(player, index) {
+
+        const opponent = document.createElement("div");
+        opponent.className = "opponent-player " + positions[opponents.length][index];
+        opponent.classList.toggle("active-turn", player.username === currentPlayer);
+
+        const avatar = document.createElement("div");
+        avatar.className = "opponent-avatar";
+        avatar.textContent = player.username.charAt(0).toUpperCase();
+
+        const username = document.createElement("strong");
+        username.textContent = player.username;
+
+        const cardCount = document.createElement("span");
+        cardCount.textContent = player.cardCount + (player.cardCount === 1 ? " CARD" : " CARDS");
+
+        const cardBacks = document.createElement("div");
+        cardBacks.className = "opponent-card-backs";
+
+        for (let i = 0; i < player.cardCount; i++) {
+            const miniCard = document.createElement("div");
+            miniCard.className = "mini-card";
+            cardBacks.appendChild(miniCard);
+        }
+
+        opponent.appendChild(avatar);
+        opponent.appendChild(username);
+        opponent.appendChild(cardCount);
+
+        if (player.niko) {
+            const badge = document.createElement("em");
+            badge.className = "niko-badge";
+            badge.textContent = "NIKO KADI!";
+            opponent.appendChild(badge);
+        }
+
+        opponent.appendChild(cardBacks);
+        opponentsArea.appendChild(opponent);
+    });
+}
+
+// ===============================
+// GAME DISPLAY
+// ===============================
+
+function renderTopCard(card) {
+
+    if (card.rank === "JOKER") {
+        topPlayedCard.className = "playing-card " + (card.color === "Red" ? "red-card" : "black-card");
+        topPlayedCard.innerHTML =
+            '<span class="card-corner top-corner">JOKER</span>' +
+            '<span class="card-symbol">★</span>' +
+            '<span class="card-corner bottom-corner">JOKER</span>';
+        return;
+    }
+
+    const symbol = SUIT_SYMBOLS[card.suit];
+    topPlayedCard.className = "playing-card " + (cardIsRed(card) ? "red-card" : "black-card");
+    topPlayedCard.innerHTML =
+        '<span class="card-corner top-corner">' + card.rank + "<br>" + symbol + "</span>" +
+        '<span class="card-symbol">' + symbol + "</span>" +
+        '<span class="card-corner bottom-corner">' + card.rank + "<br>" + symbol + "</span>";
+}
+
+function showNotification(message, duration = 3000) {
+
+    clearTimeout(turnNotificationTimer);
+
+    turnIndicator.textContent = message;
+    turnIndicator.classList.add("show");
+
+    turnNotificationTimer = setTimeout(function() {
+        if (latestGame) { updateTurnIndicator(latestGame); }
+    }, duration);
+}
+
+function updateTurnIndicator(game) {
+
+    let text;
+
+    if (game.status === "demand") {
+        text = "WAITING FOR A RESPONSE...";
+    } else if (game.currentPlayer === myUsername) {
+        text = "YOUR TURN!";
+    } else {
+        text = game.currentPlayer.toUpperCase() + "'S TURN";
+    }
+
+    turnIndicator.textContent = text;
+    turnIndicator.classList.add("show");
+}
+
+function applyGameState(game) {
+
+    latestGame = game;
+    if (game.sounds) { playSoundsForState(game); }
+
+    renderTopCard(game.topCard);
+
+    currentTrendDisplay.textContent =
+        SUIT_SYMBOLS[game.currentTrend] + " " + game.currentTrend.toUpperCase() +
+        (game.direction === -1 ? "  ↺" : "  ↻");
+
+    discardCountDisplay.textContent =
+        game.discardPileCount + (game.discardPileCount === 1 ? " CARD" : " CARDS");
+
+    drawPileElement.classList.toggle("empty", game.drawPileCount === 0);
+    lastDrawPileCount = game.drawPileCount;
+
+    renderOpponents(game.players, game.currentPlayer);
+    updateTurnIndicator(game);
+
+    const myTurnUnderAttack = game.pending && game.currentPlayer === myUsername;
+    pickCardButton.textContent = myTurnUnderAttack ? "Pick " + game.pending.amount : "Pick Card";
+
+    if (roundNumberDisplay) { roundNumberDisplay.textContent = String(game.round); }
+
+    if (game.eliminated.indexOf(myUsername) !== -1 && !iAmOut) {
+        iAmOut = true;
+        myHand = [];
+        selectedCards = [];
+        renderPlayerHand([]);
+        yourCardCount.textContent = "OUT";
+        [playCardButton, pickCardButton, multiSelectButton, nikoKadiButton].forEach(function(button) { button.disabled = true; });
+        showActionModal(function(box) {
+            addHeading(box, "YOU ARE OUT", "You can keep watching the game until it ends.");
+            addChoice(box, "Keep watching", hideActionModal);
+            addChoice(box, "Back to menu", function() { hideActionModal(); leaveToMenu(); }, "secondary");
+        });
+    }
+
+    const me = game.players.find(function(player) { return player.username === myUsername; });
+    nikoKadiButton.classList.toggle("active", !!(me && me.niko));
+
+    if (game.activity) {
+        gameActivity.textContent = game.activity;
+    }
+}
+
+socket.on("game:started", function(gameData) {
+
+    KadiAudio.sfx("start");
+    lastCurrentPlayer = gameData.currentPlayer;
+
+    gameOverInfo = null;
+    iVotedRematch = false;
+    iAmOut = false;
+    [playCardButton, pickCardButton, multiSelectButton, nikoKadiButton].forEach(function(button) { button.disabled = false; });
+    selectedCards = [];
+    multiSelectMode = false;
+    multiSelectButton.classList.remove("active");
+
+    hideActionModal();
+    gameActivity.textContent = "GAME STARTED. First card: " +
+        gameData.startingCard.rank + " of " + gameData.startingCard.suit;
+    applyGameState(Object.assign({}, gameData, { activity: gameActivity.textContent }));
+    showGame();
+});
+
+socket.on("game:state", applyGameState);
+
+socket.on("game:round-over", function(info) {
+    const out = info.eliminated.join(", ");
+    showNotification(info.winner + " won round " + info.round + "! " + out + " is out. Next round...", 6000);
+});
+
+socket.on("game:private-hand", function(hand) {
+
+    if (iAmOut) { return; }
+
+    myHand = hand;
+    yourCardCount.textContent = hand.length + (hand.length === 1 ? " CARD" : " CARDS");
+    renderPlayerHand(hand);
+});
+
+socket.on("game:shuffle-start", function() {
+
+    KadiAudio.sfx("shuffle");
+
+    drawPileElement.classList.remove("empty");
+    drawPileElement.classList.add("shuffling");
+
+    setTimeout(function() {
+        drawPileElement.classList.remove("shuffling");
+    }, 1200);
+});
+
+// ===============================
+// PROMPTS (Ace suit, double demand, game over)
+// ===============================
+
+function showActionModal(build) {
+    actionModalContent.innerHTML = "";
+    build(actionModalContent);
+    actionModal.classList.add("active");
+}
+
+function hideActionModal() {
+    actionModal.classList.remove("active");
+}
+
+function addHeading(container, title, text) {
+    const heading = document.createElement("h2");
+    heading.textContent = title;
+    container.appendChild(heading);
+    if (text) {
+        const paragraph = document.createElement("p");
+        paragraph.textContent = text;
+        container.appendChild(paragraph);
+    }
+}
+
+function addChoice(container, label, onClick, extraClass) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "action-choice" + (extraClass ? " " + extraClass : "");
+    button.textContent = label;
+    button.addEventListener("click", onClick);
+    container.appendChild(button);
+    return button;
+}
+
+function askTrendThenPlay() {
+
+    showActionModal(function(box) {
+
+        addHeading(box, "Choose the new trend", "Which suit should the game follow?");
+
+        Object.keys(SUIT_SYMBOLS).forEach(function(suit) {
+            const red = suit === "Hearts" || suit === "Diamonds";
+            addChoice(box, SUIT_SYMBOLS[suit] + " " + suit, function() {
+                hideActionModal();
+                submitPlay(suit);
+            }, red ? "red" : "");
+        });
+
+        addChoice(box, "Cancel", hideActionModal, "secondary");
+    });
+}
+
+socket.on("game:demand-respond", function(data) {
+
+    showActionModal(function(box) {
+
+        addHeading(
+            box,
+            "DOUBLE DEMAND!",
+            data.demander + " demands the " + data.card.rank + " of " + data.card.suit +
+            ". You do not have it, but you hold an Ace. Play an Ace to force a new demand?"
+        );
+
+        data.aces.forEach(function(aceId) {
+            const suit = aceId.split("-")[0];
+            addChoice(box, "Play A " + SUIT_SYMBOLS[suit], function() {
+                hideActionModal();
+                socket.emit("game:demand-respond", { action: "ace", aceId: aceId }, function(response) {
+                    if (!response.success) { showNotification(response.message, 4000); }
+                });
+            });
+        });
+
+        addChoice(box, "Do nothing", function() {
+            hideActionModal();
+            socket.emit("game:demand-respond", { action: "pass" }, function(response) {
+                if (!response.success) { showNotification(response.message, 4000); }
+            });
+        }, "secondary");
+    });
+});
+
+socket.on("game:demand-choose", function(data) {
+
+    showActionModal(function(box) {
+
+        addHeading(box, "Change your demand", "Your opponent countered with an Ace. Demand another card. If they do not drop it, you win.");
+
+        const message = document.createElement("p");
+        message.className = "modal-message";
+
+        const grid = document.createElement("div");
+        grid.className = "demand-grid";
+
+        Object.keys(SUIT_SYMBOLS).forEach(function(suit) {
+            const red = suit === "Hearts" || suit === "Diamonds";
+            RANK_ORDER.forEach(function(rank) {
+                const available = data.available.includes(suit + "-" + rank);
+                const button = addChoice(grid, rank + SUIT_SYMBOLS[suit], function() {
+                    socket.emit("game:demand-choose", { rank: rank, suit: suit }, function(response) {
+                        if (!response.success) { message.textContent = response.message; return; }
+                        hideActionModal();
+                    });
+                }, "small " + (red ? "red" : ""));
+                button.disabled = !available;
+            });
+        });
+
+        box.appendChild(grid);
+        box.appendChild(message);
+    });
+});
+
+// ===============================
+// GAME OVER: play again or leave
+// ===============================
+
+let gameOverInfo = null;
+let rematchInfo = { voted: [], total: 0 };
+let iVotedRematch = false;
+
+function renderGameOver() {
+
+    if (!gameOverInfo) { return; }
+
+    showActionModal(function(box) {
+
+        const won = gameOverInfo.winner === myUsername;
+
+        addHeading(
+            box,
+            won ? "YOU WIN!" : gameOverInfo.winner + " WINS",
+            gameOverInfo.method ? "Won by: " + gameOverInfo.method : ""
+        );
+
+        const status = document.createElement("p");
+        status.className = "modal-message";
+
+        if (rematchInfo.total >= 2) {
+
+            status.textContent = rematchInfo.voted.length + " of " + rematchInfo.total + " players want to play again.";
+
+            const again = addChoice(
+                box,
+                iVotedRematch ? "Waiting for the others..." : "Play again",
+                function() {
+                    iVotedRematch = true;
+                    socket.emit("game:rematch", function(response) {
+                        if (!response.success) { iVotedRematch = false; }
+                        renderGameOver();
+                    });
+                    renderGameOver();
+                }
+            );
+
+            again.disabled = iVotedRematch;
+
+        } else {
+            status.textContent = "The other players have left the game.";
+        }
+
+        box.appendChild(status);
+
+        addChoice(box, "Leave game", function() {
+            hideActionModal();
+            leaveToMenu();
+        }, "secondary");
+    });
+}
+
+socket.on("game:over", function(result) {
+
+    setTimeout(function() {
+        KadiAudio.duck(5000);
+        KadiAudio.sfx(result.winner === myUsername ? "win" : "lose");
+    }, 900);
+
+    gameOverInfo = result;
+    iVotedRematch = false;
+    hideActionModal();
+    renderGameOver();
+});
+
+socket.on("game:rematch-update", function(info) {
+
+    rematchInfo = info;
+
+    if (gameOverInfo) { renderGameOver(); }
+});
+
+// ===============================
+// RECEIVE LIVE ROOM UPDATES
+// ===============================
+
+socket.on("room:update", function(roomData) {
+
+    if (activeRoom && roomData.code === activeRoom.code) {
+        if (lastRoomPlayerCount !== null && roomData.players.length > lastRoomPlayerCount) { KadiAudio.sfx("join"); }
+        if (lastRoomPlayerCount !== null && roomData.players.length < lastRoomPlayerCount) { KadiAudio.sfx("leave"); }
+        lastRoomPlayerCount = roomData.players.length;
+        activeRoom = roomData;
+        updateLobby();
+    }
+});
+
+function leaveToMenu() {
+
+    socket.emit("room:leave", function() {
+
+        activeRoom = null;
+        latestGame = null;
+        lastRoomPlayerCount = null;
+        lastCurrentPlayer = null;
+        gameOverInfo = null;
+        iVotedRematch = false;
+        iAmOut = false;
+        [playCardButton, pickCardButton, multiSelectButton, nikoKadiButton].forEach(function(button) { button.disabled = false; });
+        myHand = [];
+        selectedCards = [];
+        multiSelectMode = false;
+
+        hideActionModal();
+        KadiAudio.music("lobby");
+        document.body.classList.remove("in-game");
+        gameScreen.classList.remove("active");
+        lobbyScreen.classList.remove("active");
+        roomMenu.style.display = "";
+        lobbyCopyCodeBtn.textContent = "Copy Code";
+
+        playerHand.innerHTML = "";
+        opponentsArea.innerHTML = "";
+        pickCardButton.textContent = "Pick Card";
+        multiSelectButton.classList.remove("active");
+    });
+}
+
+// ===============================
+// CREATE ROOM WINDOW
+// ===============================
+
+createRoomBtn.addEventListener("click", function() {
+
+    generatedRoomCode.textContent = "--------";
+
+    createUsername.value = "";
+    createRoomMessage.textContent = "";
+
+    copyRoomCodeBtn.textContent = "Copy Code";
+
+    openModal(createModal);
+
+});
+//===============================
+// PLAY CARD BUTTON
+// ===============================  
+// ===============================
+// PLAY, MULTI-SELECT, PICK, NIKO KADI, LEAVE
+// ===============================
+
+function submitPlay(trend) {
+
+    socket.emit("game:play-card", { cardIds: selectedCards.slice(), trend: trend }, function(response) {
+
+        if (!response.success && !response.penalty) {
+            showNotification(response.message, 4500);
+            return;
+        }
+
+        if (response.penalty) {
+            showNotification(response.message, 5000);
+        }
+
+        clearSelection();
+    });
+}
+
+playCardButton.addEventListener("click", function() {
+
+    if (selectedCards.length === 0) {
+        showNotification("Select at least one card.", 2500);
+        return;
+    }
+
+    const chosen = selectedCards.map(function(id) {
+        return myHand.find(function(card) { return card.id === id; });
+    });
+
+    // Aces let you pick the new trend, except a normal Ace cancelling an attack (it keeps its own suit)
+    const allAces = chosen.every(function(card) { return card && card.rank === "A"; });
+    const underAttack = latestGame && latestGame.pending;
+    const hasSpadesAce = chosen.some(function(card) { return card && card.id === "Spades-A"; });
+    const opposingWin = latestGame && latestGame.status === "oppose";
+    if (allAces && !opposingWin && (!underAttack || hasSpadesAce)) {
+        askTrendThenPlay();
+        return;
+    }
+
+    submitPlay();
+});
+
+multiSelectButton.addEventListener("click", function() {
+
+    multiSelectMode = !multiSelectMode;
+    multiSelectButton.classList.toggle("active", multiSelectMode);
+
+    if (multiSelectMode) {
+        showNotification("Tap cards in the order you want to play them.", 3500);
+    } else {
+        selectedCards = [];
+        refreshSelection();
+        showNotification("Multi-select mode off.", 2000);
+    }
+});
+
+pickCardButton.addEventListener("click", function() {
+
+    socket.emit("game:draw-card", function(response) {
+
+        if (!response.success) {
+            showNotification(response.message, 4000);
+            return;
+        }
+
+        clearSelection();
+    });
+});
+
+nikoKadiButton.addEventListener("click", function() {
+
+    socket.emit("game:niko-kadi", function(response) {
+
+        if (!response.success) {
+            showNotification(response.message, 6000);
+        }
+    });
+});
+
+leaveGameButton.addEventListener("click", leaveToMenu);
+
+// ===============================
+// CREATE ROOM ON SERVER
+// ===============================
+
+enterLobbyBtn.addEventListener("click", function() {
+
+    const username = createUsername.value.trim();
+    const capacity = Number(roomCapacity.value);
+
+    if (username === "") {
+
+        createRoomMessage.textContent =
+            "Please enter a username.";
+
+        return;
+    }
+
+    if (!socket.connected) {
+
+        createRoomMessage.textContent =
+            "Not connected to the server. Please wait.";
+
+        return;
+    }
+
+    enterLobbyBtn.disabled = true;
+
+    socket.emit("room:create", {
+        username: username,
+        capacity: capacity
+    }, function(response) {
+
+        enterLobbyBtn.disabled = false;
+
+        if (!response.success) {
+
+            createRoomMessage.textContent = response.message;
+            return;
+
+        }
+
+        activeRoom = response.room;
+        myUsername = username;
+
+        generatedRoomCode.textContent = activeRoom.code;
+
+
+        showLobby();
+
+    });
+
+});
+
+
+// ===============================
+// COPY ROOM CODE IN CREATE WINDOW
+// ===============================
+
+copyRoomCodeBtn.addEventListener("click", async function() {
+
+    if (!activeRoom) {
+
+        createRoomMessage.textContent =
+            "Enter the lobby first to generate your room code.";
+
+        return;
+    }
+
+    try {
+
+        await navigator.clipboard.writeText(activeRoom.code);
+
+        copyRoomCodeBtn.textContent = "Copied!";
+
+    } catch (error) {
+
+        createRoomMessage.textContent =
+            "Please copy this code manually: " + activeRoom.code;
+
+    }
+
+});
+
+
+// ===============================
+// OPEN JOIN WINDOW
+// ===============================
+
+openJoinBtn.addEventListener("click", function() {
+
+    joinRoomCode.value = "";
+    joinUsername.value = "";
+    joinRoomMessage.textContent = "";
+
+    openModal(joinModal);
+
+});
+
+
+// ===============================
+// JOIN ROOM ON SERVER
+// ===============================
+
+joinRoomBtn.addEventListener("click", function() {
+
+    const code = joinRoomCode.value.trim();
+    const username = joinUsername.value.trim();
+
+    if (!/^\d{8}$/.test(code)) {
+
+        joinRoomMessage.textContent =
+            "Enter a valid 8-digit room code.";
+
+        return;
+    }
+
+    if (username === "") {
+
+        joinRoomMessage.textContent =
+            "Please enter a username.";
+
+        return;
+    }
+
+    if (!socket.connected) {
+
+        joinRoomMessage.textContent =
+            "Not connected to the server. Please wait.";
+
+        return;
+    }
+
+    joinRoomBtn.disabled = true;
+
+    socket.emit("room:join", {
+        code: code,
+        username: username
+    }, function(response) {
+
+        joinRoomBtn.disabled = false;
+
+        if (!response.success) {
+
+            joinRoomMessage.textContent = response.message;
+            return;
+
+        }
+
+        activeRoom = response.room;
+        myUsername = username;
+
+
+        showLobby();
+
+    });
+
+});
+
+
+// ===============================
+// COPY CODE FROM LOBBY
+// ===============================
+
+lobbyCopyCodeBtn.addEventListener("click", async function() {
+
+    if (!activeRoom) {
+        return;
+    }
+
+    try {
+
+        await navigator.clipboard.writeText(activeRoom.code);
+
+        lobbyCopyCodeBtn.textContent = "Copied!";
+
+    } catch (error) {
+
+        lobbyStatusMessage.textContent =
+            "Room code: " + activeRoom.code;
+
+    }
+
+});
+
+
+// ===============================
+// LEAVE ROOM
+// ===============================
+
+leaveLobbyBtn.addEventListener("click", function() {
+
+    if (!activeRoom) {
+        return;
+    }
+
+    leaveLobbyBtn.disabled = true;
+
+    socket.emit("room:leave", function(response) {
+
+        leaveLobbyBtn.disabled = false;
+
+        activeRoom = null;
+
+        lobbyScreen.classList.remove("active");
+
+        roomMenu.style.display = "";
+
+        lobbyCopyCodeBtn.textContent = "Copy Code";
+
+
+    });
+
+});
+
+
+// ===============================
+// CLOSE BUTTONS
+// ===============================
+
+document.querySelectorAll(".close-modal").forEach(function(button) {
+
+    button.addEventListener("click", function() {
+
+        const modalId = button.dataset.close;
+
+        closeModal(document.getElementById(modalId));
+
+    });
+
+});
+
+
+// CLOSE WHEN CLICKING OUTSIDE
+
+document.querySelectorAll(".modal:not(.action-modal)").forEach(function(modal) {
+
+    modal.addEventListener("click", function(event) {
+
+        if (event.target === modal) {
+            closeModal(modal);
+        }
+
+    });
+
+});
+
+
+// CLOSE USING ESCAPE
+
+document.addEventListener("keydown", function(event) {
+
+    if (event.key === "Escape") {
+
+        closeModal(createModal);
+        closeModal(joinModal);
+
+    }
+
+});
+
+// ===============================
+// STARTING CARD VOTING
+// ===============================
+
+cardVoteButtons.forEach(function(button) {
+
+    button.addEventListener("click", function() {
+
+        const cards = Number(button.dataset.cards);
+
+        if (!activeRoom) {
+            return;
+        }
+
+        socket.emit("room:vote-starting-cards", {
+            cards: cards
+        }, function(response) {
+
+            if (!response.success) {
+
+                cardVoteStatus.textContent = response.message;
+                return;
+
+            }
+
+            updateLobby();
+
+        });
+
+    });
+
+});
+
+window.addEventListener("resize", arrangePlayerHand);
+
+// ===============================
+// SOUND: theme songs, switches, sound effects
+// ===============================
+
+KadiAudio.music("lobby");
+
+KadiAudio.onChange(function(audioState) {
+    document.querySelectorAll(".sound-btn").forEach(function(button) {
+        const on = button.dataset.sound === "music" ? audioState.music : audioState.sfx;
+        button.classList.toggle("off", !on);
+        if (button.dataset.sound === "sfx") { button.innerHTML = on ? "&#128266;" : "&#128263;"; }
+    });
+});
+
+document.querySelectorAll(".sound-btn").forEach(function(button) {
+    button.addEventListener("click", function() {
+        if (button.dataset.sound === "music") { KadiAudio.toggleMusic(); } else { KadiAudio.toggleSfx(); }
+    });
+});
+
+// soft click on every normal button
+document.addEventListener("click", function(event) {
+    const button = event.target.closest("button");
+    if (button && !button.classList.contains("sound-btn")) { KadiAudio.sfx("click"); }
+});
+
+// what each game event sounds like for THIS player
+function playGameSound(sound) {
+
+    switch (sound.n) {
+        case "attack":
+        case "stack":
+        case "kickback":
+            if (sound.target === myUsername) {
+                KadiAudio.sfx("attacked", { big: sound.big });
+            } else {
+                KadiAudio.sfx(sound.n, { big: sound.big });
+            }
+            break;
+        case "pickAttack":
+            KadiAudio.sfx("pickAttack", { count: sound.count });
+            break;
+        case "roundWin":
+            KadiAudio.sfx(sound.who === myUsername ? "roundWin" : "roundOther");
+            break;
+        case "out":
+            KadiAudio.sfx(sound.target === myUsername ? "lose" : "out");
+            break;
+        default:
+            KadiAudio.sfx(sound.n);
+    }
+}
+
+let lastCurrentPlayer = null;
+let lastRoomPlayerCount = null;
+
+function playSoundsForState(game) {
+
+    (game.sounds || []).forEach(function(sound, index) {
+        setTimeout(function() { playGameSound(sound); }, index * 380);
+    });
+
+    // a soft ping when it becomes your turn
+    if (game.status !== "over" && game.currentPlayer === myUsername && lastCurrentPlayer !== myUsername) {
+        setTimeout(function() { KadiAudio.sfx("turn"); }, (game.sounds || []).length * 380 + 350);
+    }
+
+    lastCurrentPlayer = game.currentPlayer;
+}
