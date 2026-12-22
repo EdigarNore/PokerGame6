@@ -18,7 +18,9 @@
         try { localStorage.setItem(key, value ? "1" : "0"); } catch (e) { /* private mode: ignore */ }
     }
 
-    var ctx = null, master = null, musicBus = null, sfxBus = null, noiseBuffer = null;
+    var ctx = null, master = null, musicBus = null, sfxBus = null;
+    var voiceMusicGain = null, voiceSfxGain = null, noiseBuffer = null;
+    var voiceMode = false;
     var musicOn = load(KEY_MUSIC);
     var sfxOn = load(KEY_SFX);
     var wantedTrack = null;
@@ -45,11 +47,21 @@
         master.gain.value = 0.9;
         musicBus = ctx.createGain();
         musicBus.gain.value = 0.32;
+
         sfxBus = ctx.createGain();
         sfxBus.gain.value = 0.95;
 
-        musicBus.connect(master);
-        sfxBus.connect(master);
+        voiceMusicGain = ctx.createGain();
+        voiceMusicGain.gain.value = voiceMode ? 0.35 : 1;
+
+        voiceSfxGain = ctx.createGain();
+        voiceSfxGain.gain.value = voiceMode ? 0.45 : 1;
+
+        musicBus.connect(voiceMusicGain);
+        voiceMusicGain.connect(master);
+
+        sfxBus.connect(voiceSfxGain);
+        voiceSfxGain.connect(master);
         master.connect(compressor);
         compressor.connect(ctx.destination);
 
@@ -427,6 +439,31 @@
         musicBus.gain.linearRampToValueAtTime(0.32, now + ms / 1000);
     }
 
+    // Adjust background audio while voice chat is active.
+    function setVoiceMode(enabled) {
+         voiceMode = !!enabled;
+
+         if (!ctx || !voiceMusicGain || !voiceSfxGain) {
+             return;
+         }
+
+        var now = ctx.currentTime;
+
+        voiceMusicGain.gain.cancelScheduledValues(now);
+        voiceMusicGain.gain.setTargetAtTime(
+             voiceMode ? 0.35 : 1,
+             now,
+             0.15
+        );
+
+        voiceSfxGain.gain.cancelScheduledValues(now);
+        voiceSfxGain.gain.setTargetAtTime(
+             voiceMode ? 0.45 : 1,
+             now,
+             0.15
+        );
+    }
+
     // ---------- public API ----------
 
     function music(name) {
@@ -466,6 +503,7 @@
         music: music,
         sfx: sfx,
         duck: duck,
+        setVoiceMode: setVoiceMode,
         toggleMusic: toggleMusic,
         toggleSfx: toggleSfx,
         state: state,

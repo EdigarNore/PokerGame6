@@ -75,6 +75,7 @@ function broadcast(room, result = {}) {
     io.to(room.code).emit('game:over', {
       winner: g.names[result.over.winner] || 'Nobody',
       method: result.over.method,
+      detail: result.over.detail || '',
     });
     room.rematchVotes.clear();
     emitRematchUpdate(room);
@@ -98,6 +99,15 @@ function removeFromRoom(socket) {
   const player = room.players.get(socket.id);
   room.startingCardVotes.delete(socket.id);
   room.rematchVotes.delete(socket.id);
+
+  if (room.voicePlayers?.delete(socket.id)) {
+
+      socket.to(code).emit("voice:peer-left", {
+          id: socket.id
+      });
+
+  }
+
   room.players.delete(socket.id);
   socket.leave(code);
   delete socket.data.roomCode;
@@ -122,7 +132,15 @@ io.on('connection', (socket) => {
     if (!username || username.length > 20) return callback({ success: false, message: 'Enter a username between 1 and 20 characters.' });
     if (!Number.isInteger(capacity) || capacity < 2 || capacity > 6) return callback({ success: false, message: 'Room capacity must be between 2 and 6 players.' });
     const code = generateRoomCode();
-    const room = { code, capacity, players: new Map(), startingCardVotes: new Map(), rematchVotes: new Set(), game: null };
+    const room = {
+    code,
+    capacity,
+    players: new Map(),
+    startingCardVotes: new Map(),
+    rematchVotes: new Set(),
+    voicePlayers: new Set(),
+    game: null
+    };
     room.players.set(socket.id, { username });
     rooms.set(code, room);
     socket.join(code);
@@ -185,6 +203,129 @@ io.on('connection', (socket) => {
   socket.on('game:niko-kadi', (callback) => act(socket, callback, (g) => Game.declareNiko(g, socket.id)));
   socket.on('game:demand-respond', (data, callback) => act(socket, callback, (g) => Game.demandRespond(g, socket.id, data)));
   socket.on('game:demand-choose', (data, callback) => act(socket, callback, (g) => Game.demandChoose(g, socket.id, data)));
+
+
+  // ===============================
+  // ROOM VOICE CHAT SIGNALING
+  // ===============================
+
+  // A player joins voice chat
+  socket.on('voice:join', (callback) => {
+
+    const reply = typeof callback === 'function'
+      ? callback
+      : () => {};
+
+    const room = rooms.get(socket.data.roomCode);
+
+    if (!room || !room.players.has(socket.id)) {
+      return reply({
+        success: false,
+        message: 'You must be inside a room first.'
+      });
+    }
+
+    if (!room.voicePlayers) {
+      room.voicePlayers = new Set();
+    }
+
+    // Get existing voice participants before adding this player
+    const existingPeers = [...room.voicePlayers]
+      .filter(id => room.players.has(id))
+      .map(id => ({
+        id,
+        username: room.players.get(id).username
+      }));
+
+    room.voicePlayers.add(socket.id);
+
+    // Notify existing voice participants
+    socket.to(room.code).emit('voice:peer-joined', {
+      id: socket.id,
+      username: room.players.get(socket.id).username
+    });
+
+    reply({
+      success: true,
+      peers: existingPeers
+    });
+
+  });
+
+
+  // A player leaves voice chat
+  socket.on('voice:leave', () => {
+
+    const room = rooms.get(socket.data.roomCode);
+
+    if (!room || !room.voicePlayers) return;
+
+    if (!room.voicePlayers.has(socket.id)) return;
+
+    room.voicePlayers.delete(socket.id);
+
+    socket.to(room.code).emit('voice:peer-left', {
+      id: socket.id
+    });
+
+  });
+
+
+  // Forward WebRTC offers, answers and connection candidates
+  function relayVoiceEvent(eventName, data) {
+
+    const room = rooms.get(socket.data.roomCode);
+
+    if (!room || !room.voicePlayers) return;
+
+    if (!room.voicePlayers.has(socket.id)) return;
+
+    const targetId = data?.targetId;
+
+    if (typeof targetId !== 'string') return;
+
+    if (!room.voicePlayers.has(targetId)) return;
+
+    if (!room.players.has(targetId)) return;
+
+    const payload = {
+      senderId: socket.id
+    };
+
+    if (eventName === 'voice:offer' ||
+        eventName === 'voice:answer') {
+
+      if (!data.description ||
+          typeof data.description !== 'object') return;
+
+      payload.description = data.description;
+
+    } else if (eventName === 'voice:ice-candidate') {
+
+      if (!data.candidate ||
+          typeof data.candidate !== 'object') return;
+
+      payload.candidate = data.candidate;
+
+    }
+
+    io.to(targetId).emit(eventName, payload);
+
+  }
+
+
+  socket.on('voice:offer', data => {
+    relayVoiceEvent('voice:offer', data);
+  });
+
+  socket.on('voice:answer', data => {
+    relayVoiceEvent('voice:answer', data);
+  });
+
+  socket.on('voice:ice-candidate', data => {
+    relayVoiceEvent('voice:ice-candidate', data);
+  });
+
 
   socket.on('room:leave', (callback) => {
     const done = removeFromRoom(socket);

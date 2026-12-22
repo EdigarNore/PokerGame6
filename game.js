@@ -14,6 +14,7 @@ const WRONG_PLAY_PENALTY = 1;       // cards picked for a wrong move (plus the a
 const DOUBLE_DEMAND_PENALTY = 0;    // cards the demander picks when the demanded card is dropped
 const OPPOSED_WIN_PENALTY = 0;      // cards the player picks when the next player opposes their win with an Ace
 const MAX_HAND = 11;                // more than this many cards and you are out
+const MAX_NIKO_HAND = 5;            // Niko Kadi can only be called (and kept) with this many cards or fewer
 
 let logger = () => {};
 function setLogger(fn) { logger = typeof fn === 'function' ? fn : () => {}; }
@@ -47,7 +48,7 @@ function dealRound(g, ids) {
   const [first] = deck.splice(deck.findIndex((c) => ORDINARY.includes(c.rank)), 1);
   Object.assign(g, {
     deck, discard: [first], trend: first.suit, direction: 1,
-    pending: null, status: 'playing', demand: null, oppose: null, niko: {},
+    pending: null, status: 'playing', demand: null, oppose: null, niko: {}, lastMove: {},
   });
 }
 
@@ -93,6 +94,8 @@ function drawInto(g, id, count) {
     drawn++;
   }
   if (g.deck.length === 0) recycle(g);
+  // Picking up cards past the Niko Kadi limit makes the announcement void: it has to be made again.
+  if (g.hands[id].length > MAX_NIKO_HAND) delete g.niko[id];
   return drawn;
 }
 function takeShuffled(g) { const s = g.shuffled; g.shuffled = false; return s; }
@@ -129,10 +132,10 @@ function isWinningSequence(seq) {
   return answers.every((c) => ORDINARY.includes(c.rank) && c.rank === answers[0].rank) &&
     answers[0].suit === seq[i - 1].suit;
 }
-// You may call Niko Kadi while holding at least one winning card (4, 5, 6, 7, 9 or 10). Other cards (A, 2, 3, 8, J, K, Q,
+// You may call Niko Kadi with 5 cards or fewer, while holding at least one winning card (4, 5, 6, 7, 9 or 10). Other cards (A, 2, 3, 8, J, K, Q,
 // Joker) are only "supporting" cards: they can help you get there, but you can never finish the game on them.
 function canClaim(hand) {
-  return hand.some((c) => ORDINARY.includes(c.rank));
+  return hand.length <= MAX_NIKO_HAND && hand.some((c) => ORDINARY.includes(c.rank));
 }
 
 // The call only stays valid while you still hold a winning card.
@@ -251,12 +254,14 @@ function endRound(g, winnerId, method) {
   for (const id of losers) { dropSeat(g, id); g.eliminated.push(id); }
   const roundNo = g.round;
   const winner = nm(g, winnerId);
+  const detail = (g.lastMove && g.lastMove[winnerId] ? g.lastMove[winnerId] : []).map(label).join(' + ');
+  logger(`WIN: ${winner} won round ${roundNo} by ${method}${detail ? ` with ${detail}` : ''}`);
   const outText = `${loserNames.join(', ')} ${losers.length > 1 ? 'are' : 'is'} out`;
   if (g.order.length <= 1) {
     g.status = 'over'; g.winner = winnerId; g.demand = null; g.pending = null;
     return ok({
-      activity: `${winner} wins the round (${method}). ${outText}. ${winner} wins the game!`,
-      over: { winner: winnerId, method },
+      activity: `${winner} wins the round (${method}${detail ? `: ${detail}` : ''}). ${outText}. ${winner} wins the game!`,
+      over: { winner: winnerId, method, detail },
       sounds: [{ n: 'roundWin', who: winner }],
     });
   }
@@ -264,8 +269,8 @@ function endRound(g, winnerId, method) {
   dealRound(g, g.order);
   setCurrent(g, winnerId);
   return ok({
-    activity: `${winner} wins round ${roundNo} (${method})! ${outText}. Round ${g.round} begins`,
-    roundOver: { winner, eliminated: loserNames, round: roundNo, method },
+    activity: `${winner} wins round ${roundNo} (${method}${detail ? `: ${detail}` : ''})! ${outText}. Round ${g.round} begins`,
+    roundOver: { winner, eliminated: loserNames, round: roundNo, method, detail },
     shuffled: true,
     sounds: [{ n: 'roundWin', who: winner }, ...loserNames.map((n) => ({ n: 'out', target: n }))],
   });
@@ -365,6 +370,7 @@ function playNormal(g, id, picked, opts) {
   }
 
   removeFromHand(g, id, cards);
+  (g.lastMove = g.lastMove || {})[id] = cards.slice();
   const last = cards[cards.length - 1];
   let activity = `${nm(g, id)} played ${cards.map(label).join(', ')}`;
   let skip = 0;
@@ -474,6 +480,7 @@ function doubleDemand(g, id, cards) {
   }
   g.pending = null; // the double demand cancels the attack
   removeFromHand(g, id, cards);
+  (g.lastMove = g.lastMove || {})[id] = cards.slice();
   const last = rest[rest.length - 1];
   g.trend = rest[0].suit; // trend chosen to suit the winning cards
   g.status = 'demand';

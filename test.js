@@ -6,7 +6,7 @@ function mk(hands, topCard = C('5', H)) {
   const ids = Object.keys(hands);
   return { order: ids, names: Object.fromEntries(ids.map(i => [i, i])), hands, deck: G.shuffle(G.createDeck()).slice(0, 30),
     discard: [topCard], trend: topCard.suit, current: ids[0], direction: 1, pending: null, status: 'playing', demand: null,
-    niko: {}, turn: 5, winner: null, shuffled: false, startingCards: 4, round: 1, eliminated: [] };
+    niko: {}, lastMove: {}, turn: 5, winner: null, shuffled: false, startingCards: 4, round: 1, eliminated: [] };
 }
 const ids = (...c) => c.map(x => x.id);
 // a normal win always pauses for the next player; Pick Card lets it stand
@@ -227,6 +227,41 @@ t('cannot finish on supporting cards only (A, 2, 3, 8, J, K, Q, Joker) even afte
   for (const card of [C('A', H), C('2', H), C('3', H), C('J', H), C('K', H), C('Q', H), C('8', H), C('JOKER', 'Red')]) {
     const g = mk({ a: [card], b: [C('4', S)] }); g.niko.a = 1;
     assert(G.playCards(g, 'a', ids(card)).penalty, card.rank);
+  }
+});
+
+// ---- Niko Kadi only with 5 cards or fewer ----
+t('cannot call Niko Kadi with more than 5 cards; can with 5', () => {
+  const six = [C('7', H), C('K', S), C('2', D), C('J', S), C('Q', S), C('3', S)];
+  assert(!G.declareNiko(mk({ a: six, b: [C('4', S)] }), 'a').ok);
+  assert(G.declareNiko(mk({ a: six.slice(0, 5), b: [C('4', S)] }), 'a').ok);
+});
+t('picking up cards past 5 voids the call; it must be announced again before a win', () => {
+  const g = mk({ a: [C('7', H), C('K', S), C('2', D), C('J', S), C('Q', S)], b: [C('4', S)], c: [C('6', S)] });
+  assert(G.declareNiko(g, 'a').ok && g.niko.a !== undefined);
+  G.drawCards(g, 'a');                                   // 6 cards now
+  assert.strictEqual(g.hands.a.length, 6); assert.strictEqual(g.niko.a, undefined, 'the announcement is void');
+  assert(!G.declareNiko(g, 'a').ok, 'cannot re-announce while over 5 cards');
+});
+t('an attack that pushes you past 5 voids the call, and play on: after getting back to 5 you announce again and win', () => {
+  const g = mk({ a: [C('2', H), C('9', D)], b: [C('7', H), C('K', S), C('5', D)], c: [C('4', S)] }, C('5', H));
+  assert(G.declareNiko(g, 'b').ok);
+  G.playCards(g, 'a', ids(C('2', H))); G.drawCards(g, 'b');                     // b picks 2: 3 + 2 = 5 cards: call stands
+  assert(g.niko.b !== undefined);
+  const g2 = mk({ a: [C('3', H), C('9', D)], b: [C('7', H), C('K', S), C('5', D), C('4', D)], c: [C('4', S)] }, C('5', H));
+  G.declareNiko(g2, 'b'); G.playCards(g2, 'a', ids(C('3', H))); G.drawCards(g2, 'b'); // 4 + 3 = 7 cards: void
+  assert.strictEqual(g2.hands.b.length, 7); assert.strictEqual(g2.niko.b, undefined);
+});
+t('a win states the exact cards it was made with', () => {
+  const g = mk({ a: [C('7', H)], b: [C('4', S), C('9', S)] }); G.declareNiko(g, 'a'); g.turn += 2;
+  const r = winMove(g, 'a', ids(C('7', H))); assert.strictEqual(r.over.detail, '7 of Hearts');
+  const g2 = mk({ a: [C('A', S), C('7', H)], b: [C('4', S)] }); g2.niko.a = 1;
+  assert.strictEqual(G.playCards(g2, 'a', ids(C('A', S), C('7', H))).over.detail, 'A of Spades + 7 of Hearts');
+});
+t('an Ace as the last card can never win (alone or with other Aces), even after calling Niko Kadi', () => {
+  for (const hand of [[C('A', H)], [C('A', H), C('A', D)], [C('A', S)], [C('A', S), C('A', H)]]) {
+    const g = mk({ a: hand, b: [C('4', S)] }); g.niko.a = 1;
+    const r = G.playCards(g, 'a', ids(...hand)); assert(r.penalty && !r.over, hand.map(c => c.id).join());
   }
 });
 

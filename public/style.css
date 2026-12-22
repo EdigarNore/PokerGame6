@@ -875,6 +875,7 @@ body.in-game .app-container {
     line-height: 1.25;
     display: -webkit-box;
     -webkit-line-clamp: 2;
+    line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow: hidden;
 }
@@ -1013,6 +1014,23 @@ body.in-game .app-container {
 .opponent-player.active-turn .opponent-avatar {
     box-shadow: 0 0 0 3px #d4af37, 0 0 16px rgba(212, 175, 55, 0.8);
 }
+.opponent-player.speaking .opponent-avatar {
+    animation: speakingPulse 1.2s ease-in-out infinite;
+}
+
+@keyframes speakingPulse {
+
+    0%, 100% {
+        box-shadow: 0 0 0 3px #35d07f,
+                    0 0 12px rgba(53, 208, 127, 0.5);
+    }
+
+    50% {
+        box-shadow: 0 0 0 5px #35d07f,
+                    0 0 24px rgba(53, 208, 127, 1);
+    }
+
+}
 
 .niko-badge {
     font-style: normal;
@@ -1033,7 +1051,10 @@ body.in-game .app-container {
     .opponent-player.left .opponent-card-backs,
     .opponent-player.right .opponent-card-backs { display: none; }
     .opponent-player { max-width: 34%; }
-    .game-activity { -webkit-line-clamp: 3; }
+    .game-activity {
+         -webkit-line-clamp: 3;
+          line-clamp: 3;
+    }
     .game-screen.has-sides .table-center { max-width: calc(100% - 176px); }
 }
 
@@ -1221,4 +1242,25 @@ body.in-game .sound-controls.floating {
     height: 70%;
     background: #f5d778;
     transform: translateX(-50%) rotate(45deg);
+}
+
+
+/* ===============================
+   VOICE CHAT MICROPHONE
+================================ */
+
+.voice-toggle-btn {
+    position: relative;
+}
+
+.voice-toggle-btn.active {
+    background: #d4af37;
+    color: #10251c;
+    border-color: #d4af37;
+    box-shadow: 0 0 10px rgba(212, 175, 55, 0.45);
+}
+
+.voice-toggle-btn:focus-visible {
+    outline: 2px solid #f5d76e;
+    outline-offset: 3px;
 }

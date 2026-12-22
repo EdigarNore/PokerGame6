@@ -56,6 +56,699 @@ const leaveLobbyBtn = document.getElementById("leave-lobby-btn");
 
 const gameScreen = document.getElementById("game-screen");
 
+// ===============================
+// VOICE CHAT ELEMENTS
+// ===============================
+
+const voiceMicButton = document.getElementById("voice-mic-btn");
+
+// Voice connection state
+let localVoiceStream = null;
+let voiceJoined = false;
+let voiceMuted = false;
+
+
+// Stores connections to other players
+const voicePeers = new Map();
+
+// Stores audio elements for other players
+const voiceAudioElements = new Map();
+
+// Tracks which opponents are currently speaking
+const voiceSpeakingPeers = new Map();
+
+// Stores speech analysers for remote players
+const voiceAnalysers = new Map();
+
+// Stores usernames for remote voice connections
+const voicePeerUsernames = new Map();
+
+
+// ===============================
+// WEBRTC VOICE CONNECTION ENGINE
+// ===============================
+
+const voiceConfiguration = {
+    iceServers: [
+        {
+            urls: "stun:stun.l.google.com:19302"
+        }
+    ]
+};
+
+const pendingVoiceCandidates = new Map();
+
+
+function updateVoiceStatus(message, connected) {
+    if (!voiceMicButton) return;
+
+    voiceMicButton.title = message;
+    voiceMicButton.setAttribute("aria-label", message);
+}
+// UPDATE OPPONENT SPEAKING INDICATOR
+
+function updateSpeakingIndicator(peerId, speaking) {
+
+    const username = voicePeerUsernames.get(peerId);
+
+    if (!username) {
+        return;
+    }
+
+    const opponents = opponentsArea.querySelectorAll(".opponent-player");
+
+    opponents.forEach(function(opponent) {
+
+        const nameElement = opponent.querySelector("strong");
+
+        if (nameElement && nameElement.textContent === username) {
+
+            opponent.classList.toggle("speaking", speaking);
+
+        }
+
+    });
+
+}
+
+// DETECT WHEN AN OPPONENT IS SPEAKING
+
+function monitorVoiceActivity(peerId, stream) {
+
+    const audioContext = new AudioContext();
+
+    const source = audioContext.createMediaStreamSource(stream);
+    const analyser = audioContext.createAnalyser();
+
+    analyser.fftSize = 512;
+
+    source.connect(analyser);
+
+    const data = new Uint8Array(analyser.fftSize);
+
+    const voiceState = {
+        context: audioContext,
+        analyser: analyser,
+        source: source,
+        data: data,
+        animationFrame: null
+    };
+
+    voiceAnalysers.set(peerId, voiceState);
+
+    function checkVoiceActivity() {
+
+        if (!voiceAnalysers.has(peerId)) {
+            return;
+        }
+
+        analyser.getByteTimeDomainData(data);
+
+        let sum = 0;
+
+        for (let i = 0; i < data.length; i++) {
+
+            const normalized = (data[i] - 128) / 128;
+
+            sum += normalized * normalized;
+
+        }
+
+        const volume = Math.sqrt(sum / data.length);
+
+        const speaking = volume > 0.035;
+
+        voiceSpeakingPeers.set(peerId, speaking);
+        updateSpeakingIndicator(peerId, speaking);
+
+        voiceState.animationFrame = requestAnimationFrame(checkVoiceActivity);
+
+    }
+
+    checkVoiceActivity();
+
+}
+
+// CREATE CONNECTION TO ANOTHER PLAYER
+
+function createVoicePeer(peerId, username, shouldOffer) {
+    if (username) {
+        voicePeerUsernames.set(peerId, username);
+    }
+
+    if (voicePeers.has(peerId)) {
+        return voicePeers.get(peerId);
+    }
+
+    const peer = new RTCPeerConnection(voiceConfiguration);
+
+    voicePeers.set(peerId, peer);
+
+    // Send our microphone audio
+    if (localVoiceStream) {
+
+        localVoiceStream.getTracks().forEach(function(track) {
+
+            peer.addTrack(track, localVoiceStream);
+
+        });
+
+    }
+
+    // Receive the other player's audio
+    peer.ontrack = function(event) {
+
+        let audio = voiceAudioElements.get(peerId);
+
+        if (!audio) {
+
+            audio = document.createElement("audio");
+
+            audio.autoplay = true;
+            audio.playsInline = true;
+
+            document.body.appendChild(audio);
+
+            voiceAudioElements.set(peerId, audio);
+
+        }
+
+        audio.srcObject = event.streams[0];
+
+        monitorVoiceActivity(peerId, event.streams[0]);
+
+        audio.volume = 1;
+
+        audio.play().catch(function(error) {
+
+            console.warn("Voice playback needs user interaction:", error);
+
+        });
+
+    };
+
+    // Exchange network connection candidates
+    peer.onicecandidate = function(event) {
+
+        if (event.candidate) {
+
+            socket.emit("voice:ice-candidate", {
+                targetId: peerId,
+                candidate: event.candidate.toJSON()
+            });
+
+        }
+
+    };
+
+    peer.onconnectionstatechange = function() {
+
+        if (peer.connectionState === "connected") {
+
+            updateVoiceStatus("Voice chat connected", true);
+
+        }
+
+        if (peer.connectionState === "failed") {
+
+            closeVoicePeer(peerId);
+
+        }
+
+    };
+
+    // Only the player who joined most recently initiates an offer
+    if (shouldOffer) {
+
+        peer.createOffer()
+            .then(function(offer) {
+
+                return peer.setLocalDescription(offer);
+
+            })
+            .then(function() {
+
+                socket.emit("voice:offer", {
+                    targetId: peerId,
+                    description: peer.localDescription.toJSON()
+                });
+
+            })
+            .catch(function(error) {
+
+                console.error("Voice offer error:", error);
+
+            });
+
+    }
+
+    return peer;
+
+}
+
+
+// CLOSE ONE PLAYER CONNECTION
+
+function closeVoicePeer(peerId) {
+
+    const peer = voicePeers.get(peerId);
+
+    if (peer) {
+
+        peer.close();
+
+        voicePeers.delete(peerId);
+
+    }
+
+    const audio = voiceAudioElements.get(peerId);
+
+    if (audio) {
+
+        audio.srcObject = null;
+        audio.remove();
+
+        voiceAudioElements.delete(peerId);
+
+    }
+        // Stop speech detection and release audio resources
+    const voiceAnalyser = voiceAnalysers.get(peerId);
+
+    if (voiceAnalyser) {
+        if (voiceAnalyser.animationFrame) {
+               cancelAnimationFrame(voiceAnalyser.animationFrame);
+        }
+        voiceAnalyser.source.disconnect();
+        voiceAnalyser.analyser.disconnect();
+        voiceAnalyser.context.close();
+
+        voiceAnalysers.delete(peerId);
+    }
+
+    voiceSpeakingPeers.delete(peerId);
+    voicePeerUsernames.delete(peerId);
+
+    pendingVoiceCandidates.delete(peerId);
+
+}
+
+
+// CLOSE ALL VOICE CONNECTIONS
+
+function closeAllVoicePeers() {
+
+    [...voicePeers.keys()].forEach(function(peerId) {
+
+        closeVoicePeer(peerId);
+
+    });
+
+}
+
+
+// RECEIVE A WEBRTC OFFER
+
+socket.on("voice:offer", async function(data) {
+
+    if (!voiceJoined || !data.senderId) return;
+
+    const peer = createVoicePeer(
+        data.senderId,
+        "",
+        false
+    );
+
+    try {
+
+        await peer.setRemoteDescription(data.description);
+
+        const answer = await peer.createAnswer();
+
+        await peer.setLocalDescription(answer);
+
+        socket.emit("voice:answer", {
+            targetId: data.senderId,
+            description: peer.localDescription.toJSON()
+        });
+
+        const candidates =
+            pendingVoiceCandidates.get(data.senderId) || [];
+
+        for (const candidate of candidates) {
+
+            await peer.addIceCandidate(candidate);
+
+        }
+
+        pendingVoiceCandidates.delete(data.senderId);
+
+    } catch (error) {
+
+        console.error("Voice offer handling error:", error);
+
+    }
+
+});
+
+
+// RECEIVE A WEBRTC ANSWER
+
+socket.on("voice:answer", async function(data) {
+
+    const peer = voicePeers.get(data.senderId);
+
+    if (!peer) return;
+
+    try {
+
+        await peer.setRemoteDescription(data.description);
+
+        const candidates =
+            pendingVoiceCandidates.get(data.senderId) || [];
+
+        for (const candidate of candidates) {
+
+            await peer.addIceCandidate(candidate);
+
+        }
+
+        pendingVoiceCandidates.delete(data.senderId);
+
+    } catch (error) {
+
+        console.error("Voice answer handling error:", error);
+
+    }
+
+});
+
+
+// RECEIVE NETWORK CANDIDATES
+
+socket.on("voice:ice-candidate", async function(data) {
+
+    if (!voiceJoined || !data.senderId) return;
+
+    const peer = voicePeers.get(data.senderId);
+
+    if (!peer || !peer.remoteDescription) {
+
+        const candidates =
+            pendingVoiceCandidates.get(data.senderId) || [];
+
+        candidates.push(data.candidate);
+
+        pendingVoiceCandidates.set(data.senderId, candidates);
+
+        return;
+
+    }
+
+    try {
+
+        await peer.addIceCandidate(data.candidate);
+
+    } catch (error) {
+
+        console.error("ICE candidate error:", error);
+
+    }
+
+});
+
+
+// ANOTHER PLAYER LEAVES VOICE CHAT
+
+socket.on("voice:peer-left", function(data) {
+
+    closeVoicePeer(data.id);
+
+    if (voiceJoined) {
+
+        updateVoiceStatus("Voice participant left", true);
+
+    }
+
+});
+
+
+// ===============================
+// MICROPHONE AND VOICE CONTROLS
+// ===============================
+
+
+// JOIN VOICE CHAT
+
+async function joinVoiceChat() {
+
+    if (voiceJoined) return;
+
+    if (!activeRoom) {
+
+        updateVoiceStatus("Join a game room first", false);
+        return;
+
+    }
+
+    if (!navigator.mediaDevices ||
+        !navigator.mediaDevices.getUserMedia) {
+
+        updateVoiceStatus(
+            "Microphone requires HTTPS or localhost",
+            false
+        );
+
+        return;
+
+    }
+
+    try {
+
+        updateVoiceStatus("Requesting microphone permission...", false);
+
+        // Ask the player for microphone permission
+        localVoiceStream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true
+            },
+            video: false
+        });
+
+        // Start with microphone OFF
+        localVoiceStream.getAudioTracks().forEach(function(track) {
+            track.enabled = false;
+       });
+
+       voiceMuted = true;
+        // Join the room's voice channel
+        socket.emit("voice:join", function(response) {
+
+            if (!response || !response.success) {
+
+                localVoiceStream.getTracks().forEach(function(track) {
+                    track.stop();
+                });
+
+                localVoiceStream = null;
+
+                updateVoiceStatus(
+                    response?.message || "Could not join voice chat",
+                    false
+                );
+
+                return;
+
+            }
+
+            voiceJoined = true;
+            if (window.KadiAudio) {
+               KadiAudio.setVoiceMode(true);
+            }
+            
+            voiceMuted = true;
+            voiceMicButton.classList.remove("active");
+            voiceMicButton.setAttribute("aria-pressed", "false");
+            voiceMicButton.title = "Unmute microphone";
+            voiceMicButton.setAttribute("aria-label", "Unmute microphone");
+
+            updateVoiceStatus("Connecting to room...", false);
+
+            // Connect to players already in voice chat
+            response.peers.forEach(function(player) {
+
+                createVoicePeer(
+                    player.id,
+                    player.username,
+                    true
+                );
+
+            });
+
+            if (response.peers.length === 0) {
+
+                updateVoiceStatus("Voice chat ready — waiting for players", true);
+
+            }
+
+        });
+
+    } catch (error) {
+
+        console.error("Microphone error:", error);
+
+        if (localVoiceStream) {
+
+            localVoiceStream.getTracks().forEach(function(track) {
+                track.stop();
+            });
+
+            localVoiceStream = null;
+
+        }
+
+        updateVoiceStatus(
+            error.name === "NotAllowedError"
+                ? "Microphone permission denied"
+                : "Could not access microphone",
+            false
+        );
+
+    }
+
+}
+
+
+// LEAVE VOICE CHAT
+
+function leaveVoiceChat() {
+
+    if (!voiceJoined && !localVoiceStream) return;
+
+    socket.emit("voice:leave");
+
+    voiceJoined = false;
+
+    if (window.KadiAudio) {
+        KadiAudio.setVoiceMode(false);
+    }
+
+    closeAllVoicePeers();
+
+    if (localVoiceStream) {
+
+        localVoiceStream.getTracks().forEach(function(track) {
+            track.stop();
+        });
+
+        localVoiceStream = null;
+
+    }
+
+    voiceMicButton.classList.remove("active");
+    voiceMicButton.setAttribute("aria-pressed", "false");
+    voiceMicButton.title = "Join voice chat";
+    voiceMicButton.setAttribute("aria-label", "Join voice chat");
+
+updateVoiceStatus("Voice chat disconnected", false);
+
+}
+
+
+
+
+
+// BUTTON EVENTS
+
+voiceMicButton.addEventListener("click", function() {
+
+    // First click joins voice chat
+    if (!voiceJoined) {
+        joinVoiceChat();
+        return;
+    }
+
+    // Subsequent clicks mute or unmute
+    voiceMuted = !voiceMuted;
+
+    localVoiceStream.getAudioTracks().forEach(function(track) {
+        track.enabled = !voiceMuted;
+    });
+
+    voiceMicButton.classList.toggle("active", !voiceMuted);
+
+    voiceMicButton.setAttribute(
+        "aria-pressed",
+        String(!voiceMuted)
+    );
+
+    voiceMicButton.title = voiceMuted
+        ? "Unmute microphone"
+        : "Mute microphone";
+
+    voiceMicButton.setAttribute(
+        "aria-label",
+        voiceMuted ? "Unmute microphone" : "Mute microphone"
+    );
+
+    updateVoiceStatus(
+        voiceMuted
+            ? "Microphone muted — you can still hear others"
+            : "Microphone on",
+        true
+    );
+
+});
+
+
+
+// EXISTING VOICE PLAYER JOINS
+
+socket.on("voice:peer-joined", function(data) {
+
+    if (!voiceJoined || !data.id) return;
+
+    // The new participant initiates the connection.
+    // We wait for their WebRTC offer.
+    createVoicePeer(data.id, data.username, false);
+
+});
+
+
+// HANDLE SERVER DISCONNECTION
+
+socket.on("disconnect", function() {
+
+    closeAllVoicePeers();
+
+    if (localVoiceStream) {
+
+        localVoiceStream.getTracks().forEach(function(track) {
+            track.stop();
+        });
+
+        localVoiceStream = null;
+
+    }
+
+    voiceJoined = false;
+    if (window.KadiAudio) {
+        KadiAudio.setVoiceMode(false);
+    }
+
+    voiceMicButton.classList.remove("active");
+    voiceMicButton.setAttribute("aria-pressed", "false");
+    voiceMicButton.title = "Join voice chat";
+    voiceMicButton.setAttribute("aria-label", "Join voice chat");
+
+    updateVoiceStatus("Server disconnected", false);
+
+});
+
+
+
+
 
 const currentTrendDisplay = document.getElementById("current-trend");
 const topPlayedCard = document.getElementById("top-played-card");
@@ -457,6 +1150,14 @@ function renderOpponents(players, currentPlayer) {
         const opponent = document.createElement("div");
         opponent.className = "opponent-player " + positions[opponents.length][index];
         opponent.classList.toggle("active-turn", player.username === currentPlayer);
+        const isSpeaking = [...voicePeerUsernames.entries()].some(function(entry) {
+
+             return entry[1] === player.username &&
+                 voiceSpeakingPeers.get(entry[0]);
+
+        });
+
+        opponent.classList.toggle("speaking", isSpeaking);
 
         const avatar = document.createElement("div");
         avatar.className = "opponent-avatar";
@@ -615,7 +1316,7 @@ socket.on("game:state", applyGameState);
 
 socket.on("game:round-over", function(info) {
     const out = info.eliminated.join(", ");
-    showNotification(info.winner + " won round " + info.round + "! " + out + " is out. Next round...", 6000);
+    showNotification(info.winner + " won round " + info.round + (info.detail ? " with " + info.detail : "") + "! " + out + " is out. Next round...", 7000);
 });
 
 socket.on("game:private-hand", function(hand) {
@@ -772,7 +1473,7 @@ function renderGameOver() {
         addHeading(
             box,
             won ? "YOU WIN!" : gameOverInfo.winner + " WINS",
-            gameOverInfo.method ? "Won by: " + gameOverInfo.method : ""
+            gameOverInfo.method ? "Won by: " + gameOverInfo.method + (gameOverInfo.detail ? " (" + gameOverInfo.detail + ")" : "") : ""
         );
 
         const status = document.createElement("p");
@@ -846,6 +1547,9 @@ socket.on("room:update", function(roomData) {
 });
 
 function leaveToMenu() {
+
+     // Stop microphone and disconnect voice chat
+    leaveVoiceChat();
 
     socket.emit("room:leave", function() {
 
@@ -1026,7 +1730,10 @@ enterLobbyBtn.addEventListener("click", function() {
         generatedRoomCode.textContent = activeRoom.code;
 
 
-        showLobby();
+       showLobby();
+
+       // Automatically join voice chat
+       joinVoiceChat();
 
     });
 
@@ -1131,7 +1838,10 @@ joinRoomBtn.addEventListener("click", function() {
         myUsername = username;
 
 
-        showLobby();
+      showLobby();
+
+      // Automatically join voice chat
+      joinVoiceChat();
 
     });
 
@@ -1281,14 +1991,14 @@ window.addEventListener("resize", arrangePlayerHand);
 KadiAudio.music("lobby");
 
 KadiAudio.onChange(function(audioState) {
-    document.querySelectorAll(".sound-btn").forEach(function(button) {
+    document.querySelectorAll(".sound-btn[data-sound]").forEach(function(button) {
         const on = button.dataset.sound === "music" ? audioState.music : audioState.sfx;
         button.classList.toggle("off", !on);
         if (button.dataset.sound === "sfx") { button.innerHTML = on ? "&#128266;" : "&#128263;"; }
     });
 });
 
-document.querySelectorAll(".sound-btn").forEach(function(button) {
+document.querySelectorAll(".sound-btn[data-sound]").forEach(function(button) {
     button.addEventListener("click", function() {
         if (button.dataset.sound === "music") { KadiAudio.toggleMusic(); } else { KadiAudio.toggleSfx(); }
     });

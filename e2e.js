@@ -46,7 +46,7 @@ const assert = require('assert');
 
   const hasWinningCard = state[ci].hand.some(c => ['4', '5', '6', '7', '9', '10'].includes(c.rank));
   r = await emit(cs[other], 'game:niko-kadi'); // (calls are allowed any time you hold a winning card)
-  const otherCan = state[other].hand.some(c => ['4', '5', '6', '7', '9', '10'].includes(c.rank));
+  const otherCan = state[other].hand.length <= 5 && state[other].hand.some(c => ['4', '5', '6', '7', '9', '10'].includes(c.rank));
   assert.strictEqual(r.success, otherCan, 'Niko Kadi is accepted exactly when the hand holds a winning card');
   console.log('ok - Niko Kadi call accepted only with a winning card in hand');
 
