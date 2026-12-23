@@ -358,6 +358,17 @@ t('winning a round and being knocked out carry sounds', () => {
   assert(G.drawCards(g2, 'a').sounds.some(x => x.n === 'out' && x.target === 'a'));
 });
 
+// ---- reconnecting in the middle of a double demand ----
+t('a returning player is re-sent the double-demand question they still owe an answer to', () => {
+  const g = mk({ a: [C('A', S), C('7', H)], b: [C('A', D), C('K', S)], c: [C('4', S)] }); g.niko.a = 1;
+  G.playCards(g, 'a', ids(C('A', S), C('7', H)));
+  const p = G.promptFor(g, 'b'); assert(p && p.event === 'game:demand-respond' && p.payload.aces.length === 1 && p.payload.demander === 'a');
+  assert.strictEqual(G.promptFor(g, 'a'), null); assert.strictEqual(G.promptFor(g, 'c'), null);
+  G.demandRespond(g, 'b', { action: 'ace', aceId: 'Diamonds-A' });
+  const q = G.promptFor(g, 'a'); assert(q && q.event === 'game:demand-choose' && !q.payload.available.includes('Hearts-7'));
+  assert.strictEqual(G.promptFor(g, 'b'), null);
+});
+
 // ---- misc ----
 t('leaving: 2 players -> remaining player wins; 3 players -> turn passes', () => {
   const g = mk({ a: [C('7', H)], b: [C('4', S)] }); assert(G.removePlayer(g, 'b').over.winner === 'a');

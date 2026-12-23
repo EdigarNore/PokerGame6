@@ -13,6 +13,17 @@
     <script src="script.js" defer></script>
 </head>
 <body>
+    <!-- Shown while the connection is lost; it also blocks taps until the player is back -->
+    <div id="connection-overlay" class="connection-overlay">
+        <div class="connection-box">
+            <div id="connection-spinner" class="connection-spinner"></div>
+            <h2 id="connection-title">Connection lost</h2>
+            <p id="connection-detail"></p>
+            <button id="connection-btn" type="button">Leave game</button>
+        </div>
+    </div>
+    <div id="offline-banner" class="offline-banner"></div>
+    <div id="toast" class="toast"></div>
     <div class="sound-controls floating">
         <button type="button" class="sound-btn" data-sound="music" title="Music on/off" aria-label="Music on/off">&#9835;</button>
         <button type="button" class="sound-btn" data-sound="sfx" title="Sound effects on/off" aria-label="Sound effects on/off">&#128266;</button>

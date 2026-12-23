@@ -542,6 +542,30 @@ function advanceDemand(g) {
   return res;
 }
 
+// Cards that can still be demanded (not already played).
+function availableDemandCards(g) {
+  const used = new Set(g.discard.map(cardKey));
+  const available = [];
+  for (const s of SUITS) for (const r of RANKS) if (!used.has(`${r}|${s}`)) available.push(`${s}-${r}`);
+  return available;
+}
+
+// The pop-up this player still owes an answer to (used when a player reconnects in the middle of a double demand).
+function promptFor(g, id) {
+  const d = g.demand;
+  if (g.status !== 'demand' || !d) return null;
+  if (d.phase === 'respond' && d.responder === id) {
+    return {
+      event: 'game:demand-respond',
+      payload: { demander: nm(g, d.demander), card: d.card, aces: g.hands[id].filter((c) => c.rank === 'A').map((c) => c.id) },
+    };
+  }
+  if (d.phase === 'choose' && d.demander === id) {
+    return { event: 'game:demand-choose', payload: { available: availableDemandCards(g) } };
+  }
+  return null;
+}
+
 function demandRespond(g, id, data = {}) {
   const d = g.demand;
   if (g.status !== 'demand' || !d || d.phase !== 'respond' || d.responder !== id) return fail('You cannot respond right now.');
@@ -552,9 +576,7 @@ function demandRespond(g, id, data = {}) {
     g.trend = ace.suit;
     d.passed = [];
     d.phase = 'choose';
-    const available = [];
-    const used = new Set(g.discard.map(cardKey));
-    for (const s of SUITS) for (const r of RANKS) if (!used.has(`${r}|${s}`)) available.push(`${s}-${r}`);
+    const available = availableDemandCards(g);
     return ok({
       activity: `${nm(g, id)} answered with the ${label(ace)}! ${nm(g, d.demander)} must change the demand`,
       prompts: [{ to: d.demander, event: 'game:demand-choose', payload: { available } }],
@@ -635,5 +657,5 @@ function publicState(g) {
 
 module.exports = {
   SUITS, RANKS, ORDINARY, QUESTION, MAX_HAND, createDeck, shuffle, startGame, playCards, drawCards,
-  declareNiko, demandRespond, demandChoose, removePlayer, publicState, canClaim, isWinningSequence, setLogger,
+  declareNiko, demandRespond, demandChoose, removePlayer, publicState, canClaim, isWinningSequence, setLogger, promptFor,
 };

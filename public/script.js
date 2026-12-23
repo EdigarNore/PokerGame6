@@ -3,7 +3,14 @@
 // SERVER CONNECTION
 // ===============================
 
-const socket = io();
+// The connection repairs itself: it keeps retrying (with short waits) instead of giving up.
+const socket = io({
+    reconnection: true,
+    reconnectionAttempts: Infinity,
+    reconnectionDelay: 500,
+    reconnectionDelayMax: 3000,
+    timeout: 20000
+});
 
 let activeRoom = null;
 let myUsername = "";
@@ -65,6 +72,7 @@ const voiceMicButton = document.getElementById("voice-mic-btn");
 // Voice connection state
 let localVoiceStream = null;
 let voiceJoined = false;
+let voiceRejoinAfterReconnect = false;
 let voiceMuted = false;
 
 
@@ -499,7 +507,8 @@ socket.on("voice:peer-left", function(data) {
 
 // JOIN VOICE CHAT
 
-async function joinVoiceChat() {
+async function joinVoiceChat(options) {
+    options = options || {};
 
     if (voiceJoined) return;
 
@@ -526,22 +535,28 @@ async function joinVoiceChat() {
 
         updateVoiceStatus("Requesting microphone permission...", false);
 
-        // Ask the player for microphone permission
-        localVoiceStream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-                echoCancellation: true,
-                noiseSuppression: true,
-                autoGainControl: true
-            },
-            video: false
-        });
+        const reuse = options.reuseStream && localVoiceStream && localVoiceStream.active;
 
-        // Start with microphone OFF
-        localVoiceStream.getAudioTracks().forEach(function(track) {
-            track.enabled = false;
-       });
+        if (!reuse) {
 
-       voiceMuted = true;
+            // Ask the player for microphone permission
+            localVoiceStream = await navigator.mediaDevices.getUserMedia({
+                audio: {
+                    echoCancellation: true,
+                    noiseSuppression: true,
+                    autoGainControl: true
+                },
+                video: false
+            });
+
+            // Start with microphone OFF
+            localVoiceStream.getAudioTracks().forEach(function(track) {
+                track.enabled = false;
+            });
+
+            voiceMuted = true;
+        }
+
         // Join the room's voice channel
         socket.emit("voice:join", function(response) {
 
@@ -567,11 +582,11 @@ async function joinVoiceChat() {
                KadiAudio.setVoiceMode(true);
             }
             
-            voiceMuted = true;
-            voiceMicButton.classList.remove("active");
-            voiceMicButton.setAttribute("aria-pressed", "false");
-            voiceMicButton.title = "Unmute microphone";
-            voiceMicButton.setAttribute("aria-label", "Unmute microphone");
+            if (!reuse) { voiceMuted = true; }
+            voiceMicButton.classList.toggle("active", !voiceMuted);
+            voiceMicButton.setAttribute("aria-pressed", String(!voiceMuted));
+            voiceMicButton.title = voiceMuted ? "Unmute microphone" : "Mute microphone";
+            voiceMicButton.setAttribute("aria-label", voiceMuted ? "Unmute microphone" : "Mute microphone");
 
             updateVoiceStatus("Connecting to room...", false);
 
@@ -711,44 +726,33 @@ socket.on("voice:peer-joined", function(data) {
 
     // The new participant initiates the connection.
     // We wait for their WebRTC offer.
+    closeVoicePeer(data.id);
     createVoicePeer(data.id, data.username, false);
 
 });
 
 
-// HANDLE SERVER DISCONNECTION
-
+// HANDLE SERVER DISCONNECTION (voice part): the microphone is kept so voice can reconnect by itself
 socket.on("disconnect", function() {
 
+    voiceRejoinAfterReconnect = voiceJoined || voiceRejoinAfterReconnect;
+
     closeAllVoicePeers();
-
-    if (localVoiceStream) {
-
-        localVoiceStream.getTracks().forEach(function(track) {
-            track.stop();
-        });
-
-        localVoiceStream = null;
-
-    }
-
     voiceJoined = false;
+
     if (window.KadiAudio) {
         KadiAudio.setVoiceMode(false);
     }
 
-    voiceMicButton.classList.remove("active");
-    voiceMicButton.setAttribute("aria-pressed", "false");
-    voiceMicButton.title = "Join voice chat";
-    voiceMicButton.setAttribute("aria-label", "Join voice chat");
+    if (!loadSession() && localVoiceStream) {
+        // not in a room: nothing to come back to, so release the microphone
+        localVoiceStream.getTracks().forEach(function(track) { track.stop(); });
+        localVoiceStream = null;
+        voiceRejoinAfterReconnect = false;
+    }
 
-    updateVoiceStatus("Server disconnected", false);
-
+    updateVoiceStatus(voiceRejoinAfterReconnect ? "Reconnecting voice..." : "Server disconnected", false);
 });
-
-
-
-
 
 const currentTrendDisplay = document.getElementById("current-trend");
 const topPlayedCard = document.getElementById("top-played-card");
@@ -783,19 +787,6 @@ let latestGame = null;
 let turnNotificationTimer;
 let iAmOut = false;
 const roundNumberDisplay = document.getElementById("round-number");
-
-// ===============================
-// CONNECTION STATUS
-// ===============================
-
-socket.on("connect", function() {
-});
-
-socket.on("disconnect", function() {
-    lobbyStatusMessage.textContent =
-        "Connection lost. Please reconnect to the server.";
-});
-
 
 // ===============================
 // OPEN AND CLOSE WINDOWS
@@ -872,7 +863,7 @@ function updateLobby() {
             avatar.textContent =
                 player.username.charAt(0).toUpperCase();
 
-            name.textContent = player.username;
+            name.textContent = player.username + (isOffline(player.username) ? " (reconnecting...)" : "");
 
         } else {
 
@@ -1150,6 +1141,7 @@ function renderOpponents(players, currentPlayer) {
         const opponent = document.createElement("div");
         opponent.className = "opponent-player " + positions[opponents.length][index];
         opponent.classList.toggle("active-turn", player.username === currentPlayer);
+        opponent.classList.toggle("offline", isOffline(player.username));
         const isSpeaking = [...voicePeerUsernames.entries()].some(function(entry) {
 
              return entry[1] === player.username &&
@@ -1180,6 +1172,14 @@ function renderOpponents(players, currentPlayer) {
 
         opponent.appendChild(avatar);
         opponent.appendChild(username);
+
+        if (isOffline(player.username)) {
+            const tag = document.createElement("em");
+            tag.className = "offline-tag";
+            tag.textContent = "RECONNECTING";
+            opponent.appendChild(tag);
+        }
+
         opponent.appendChild(cardCount);
 
         if (player.niko) {
@@ -1248,6 +1248,7 @@ function updateTurnIndicator(game) {
 function applyGameState(game) {
 
     latestGame = game;
+    if (game.offline) { setOffline(game.offline); }
     if (game.sounds) { playSoundsForState(game); }
 
     renderTopCard(game.topCard);
@@ -1542,41 +1543,49 @@ socket.on("room:update", function(roomData) {
         if (lastRoomPlayerCount !== null && roomData.players.length < lastRoomPlayerCount) { KadiAudio.sfx("leave"); }
         lastRoomPlayerCount = roomData.players.length;
         activeRoom = roomData;
+        setOffline(roomData.players.filter(function(p) { return p.connected === false; }));
         updateLobby();
     }
 });
 
+function resetClientToMenu() {
+
+    activeRoom = null;
+    latestGame = null;
+    lastRoomPlayerCount = null;
+    lastCurrentPlayer = null;
+    gameOverInfo = null;
+    iVotedRematch = false;
+    iAmOut = false;
+    [playCardButton, pickCardButton, multiSelectButton, nikoKadiButton].forEach(function(button) { button.disabled = false; });
+    myHand = [];
+    selectedCards = [];
+    multiSelectMode = false;
+
+    hideActionModal();
+    KadiAudio.music("lobby");
+    document.body.classList.remove("in-game");
+    gameScreen.classList.remove("active");
+    lobbyScreen.classList.remove("active");
+    roomMenu.style.display = "";
+    lobbyCopyCodeBtn.textContent = "Copy Code";
+
+    playerHand.innerHTML = "";
+    opponentsArea.innerHTML = "";
+    pickCardButton.textContent = "Pick Card";
+    multiSelectButton.classList.remove("active");
+
+    setOffline([]);
+}
+
 function leaveToMenu() {
 
-     // Stop microphone and disconnect voice chat
+    // Stop microphone and disconnect voice chat
     leaveVoiceChat();
+    clearSession();
 
     socket.emit("room:leave", function() {
-
-        activeRoom = null;
-        latestGame = null;
-        lastRoomPlayerCount = null;
-        lastCurrentPlayer = null;
-        gameOverInfo = null;
-        iVotedRematch = false;
-        iAmOut = false;
-        [playCardButton, pickCardButton, multiSelectButton, nikoKadiButton].forEach(function(button) { button.disabled = false; });
-        myHand = [];
-        selectedCards = [];
-        multiSelectMode = false;
-
-        hideActionModal();
-        KadiAudio.music("lobby");
-        document.body.classList.remove("in-game");
-        gameScreen.classList.remove("active");
-        lobbyScreen.classList.remove("active");
-        roomMenu.style.display = "";
-        lobbyCopyCodeBtn.textContent = "Copy Code";
-
-        playerHand.innerHTML = "";
-        opponentsArea.innerHTML = "";
-        pickCardButton.textContent = "Pick Card";
-        multiSelectButton.classList.remove("active");
+        resetClientToMenu();
     });
 }
 
@@ -1726,6 +1735,7 @@ enterLobbyBtn.addEventListener("click", function() {
 
         activeRoom = response.room;
         myUsername = username;
+        saveSession(response.playerId, activeRoom.code, username);
 
         generatedRoomCode.textContent = activeRoom.code;
 
@@ -1836,7 +1846,7 @@ joinRoomBtn.addEventListener("click", function() {
 
         activeRoom = response.room;
         myUsername = username;
-
+        saveSession(response.playerId, activeRoom.code, username);
 
       showLobby();
 
@@ -1885,6 +1895,7 @@ leaveLobbyBtn.addEventListener("click", function() {
     }
 
     leaveLobbyBtn.disabled = true;
+    clearSession();
 
     socket.emit("room:leave", function(response) {
 
@@ -2052,4 +2063,256 @@ function playSoundsForState(game) {
     }
 
     lastCurrentPlayer = game.currentPlayer;
+}
+
+
+// ===============================
+// CONNECTION: stay in the game through slow or lost networks
+// ===============================
+//
+// Your seat is saved in this browser tab. If the connection drops (weak signal, switching networks, a refreshed page)
+// the server keeps your seat, cards and turn for GRACE_SECONDS while this page reconnects by itself and puts you back.
+
+const GRACE_SECONDS = 60;
+const SESSION_KEY = "kadi.session";
+
+function saveSession(playerId, code, username) {
+    try { sessionStorage.setItem(SESSION_KEY, JSON.stringify({ playerId: playerId, code: code, username: username })); } catch (e) { /* private mode */ }
+}
+
+function loadSession() {
+    try {
+        const saved = JSON.parse(sessionStorage.getItem(SESSION_KEY) || "null");
+        return saved && saved.playerId && saved.code ? saved : null;
+    } catch (e) { return null; }
+}
+
+function clearSession() {
+    try { sessionStorage.removeItem(SESSION_KEY); } catch (e) { /* ignore */ }
+}
+
+// ----- other players who are reconnecting -----
+
+let offlineEntries = [];
+
+function setOffline(list) {
+    offlineEntries = (list || []).map(function(p) { return { username: p.username, until: Date.now() + (p.msLeft || 0) }; });
+    renderOfflineBanner();
+    if (latestGame && gameScreen.classList.contains("active")) { renderOpponents(latestGame.players, latestGame.currentPlayer); }
+    if (activeRoom && lobbyScreen.classList.contains("active")) { updateLobby(); }
+}
+
+function isOffline(name) {
+    return offlineEntries.some(function(entry) { return entry.username === name; });
+}
+
+const offlineBanner = document.getElementById("offline-banner");
+
+function renderOfflineBanner() {
+
+    const now = Date.now();
+
+    if (offlineEntries.length === 0) {
+        offlineBanner.classList.remove("show");
+        return;
+    }
+
+    offlineBanner.textContent = offlineEntries.map(function(entry) {
+        const seconds = Math.max(0, Math.ceil((entry.until - now) / 1000));
+        return entry.username + " lost connection. Waiting " + seconds + "s for them to come back";
+    }).join("   |   ");
+
+    offlineBanner.classList.add("show");
+}
+
+setInterval(renderOfflineBanner, 500);
+
+// ----- small message at the bottom of the screen -----
+
+const toastElement = document.getElementById("toast");
+let toastTimer = null;
+
+function showToast(message) {
+    toastElement.textContent = message;
+    toastElement.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function() { toastElement.classList.remove("show"); }, 3500);
+}
+
+// ----- the full-screen "reconnecting" message (it also stops taps while there is no connection) -----
+
+const connectionOverlay = document.getElementById("connection-overlay");
+const connectionTitle = document.getElementById("connection-title");
+const connectionDetail = document.getElementById("connection-detail");
+const connectionSpinner = document.getElementById("connection-spinner");
+const connectionButton = document.getElementById("connection-btn");
+
+let overlayButtonAction = null;
+let overlayTimer = null;
+let overlayDelay = null;
+let offlineSince = 0;
+let reconnectAttempts = 0;
+
+function showOverlay(options) {
+    connectionTitle.textContent = options.title;
+    connectionDetail.textContent = options.detail || "";
+    connectionSpinner.style.display = options.spinner ? "" : "none";
+    connectionButton.textContent = options.button || "";
+    connectionButton.style.display = options.button ? "" : "none";
+    overlayButtonAction = options.onButton || null;
+    connectionOverlay.classList.add("show");
+}
+
+function hideOverlay() {
+    clearTimeout(overlayDelay);
+    clearInterval(overlayTimer);
+    overlayTimer = null;
+    connectionOverlay.classList.remove("show");
+}
+
+connectionButton.addEventListener("click", function() {
+    if (overlayButtonAction) { overlayButtonAction(); }
+});
+
+function reconnectingText() {
+
+    const grace = activeRoom && activeRoom.graceMs ? Math.round(activeRoom.graceMs / 1000) : GRACE_SECONDS;
+    const left = grace - Math.floor((Date.now() - offlineSince) / 1000);
+
+    const first = left > 0
+        ? "Trying to reconnect. Your seat and cards are kept for " + left + " more seconds."
+        : "Still trying to reconnect. You may already have been removed from the room.";
+
+    return first + (reconnectAttempts > 1 ? " (attempt " + reconnectAttempts + ")" : "");
+}
+
+function showReconnecting(title) {
+
+    showOverlay({
+        title: title || "Connection lost",
+        detail: reconnectingText(),
+        spinner: true,
+        button: "Leave game",
+        onButton: giveUpReconnecting
+    });
+
+    clearInterval(overlayTimer);
+    overlayTimer = setInterval(function() { connectionDetail.textContent = reconnectingText(); }, 500);
+}
+
+// The player chose not to wait any longer.
+function giveUpReconnecting() {
+    clearSession();
+    hideOverlay();
+    leaveVoiceChat();
+    resetClientToMenu();
+}
+
+// The server no longer has this seat (it was away too long, or the room closed).
+function seatLost(message) {
+    clearSession();
+    leaveVoiceChat();
+    resetClientToMenu();
+    showOverlay({
+        title: "You are no longer in the room",
+        detail: message || "The room closed, or you were offline for too long.",
+        spinner: false,
+        button: "OK",
+        onButton: hideOverlay
+    });
+}
+
+// Put the player back exactly where they were.
+function restoreSession(response) {
+
+    const firstRestore = !activeRoom;
+
+    activeRoom = response.room;
+    myUsername = response.username;
+    lastRoomPlayerCount = activeRoom.players.length;
+    setOffline(activeRoom.players.filter(function(p) { return p.connected === false; }));
+
+    roomMenu.style.display = "none";
+
+    if (response.inGame) { showGame(); } else { showLobby(); }
+
+    hideOverlay();
+    reconnectAttempts = 0;
+    showToast(firstRestore ? "Welcome back" : "Back online");
+
+    // voice: rejoin with the microphone that is still open (or ask again after a page refresh)
+    if (voiceRejoinAfterReconnect) {
+        voiceRejoinAfterReconnect = false;
+        joinVoiceChat({ reuseStream: true });
+    } else if (firstRestore) {
+        joinVoiceChat();
+    }
+}
+
+socket.on("connect", function() {
+
+    clearTimeout(overlayDelay);
+
+    const session = loadSession();
+
+    if (!session) {
+        hideOverlay();
+        return;
+    }
+
+    socket.emit("room:rejoin", { code: session.code, playerId: session.playerId }, function(response) {
+        if (!response || !response.success) {
+            seatLost(response && response.message);
+            return;
+        }
+        restoreSession(response);
+    });
+});
+
+socket.on("disconnect", function(reason) {
+
+    if (!loadSession()) { return; }
+
+    offlineSince = Date.now();
+    reconnectAttempts = 0;
+
+    // very short blips are not worth a full-screen message
+    clearTimeout(overlayDelay);
+    overlayDelay = setTimeout(function() { showReconnecting("Connection lost"); }, 700);
+
+    // the server asked us to leave (it does not do this normally): come back anyway
+    if (reason === "io server disconnect") { socket.connect(); }
+});
+
+socket.io.on("reconnect_attempt", function(attempt) {
+    reconnectAttempts = attempt;
+});
+
+// The same seat was opened in another tab or window: this one steps aside.
+socket.on("session:replaced", function() {
+    clearSession();
+    leaveVoiceChat();
+    resetClientToMenu();
+    showOverlay({
+        title: "Opened in another window",
+        detail: "This game is now open in another tab or window.",
+        spinner: false,
+        button: "OK",
+        onButton: hideOverlay
+    });
+});
+
+// Try again at once when the network comes back or the tab is opened again.
+window.addEventListener("online", function() {
+    if (!socket.connected) { socket.connect(); }
+});
+
+document.addEventListener("visibilitychange", function() {
+    if (!document.hidden && !socket.connected && loadSession()) { socket.connect(); }
+});
+
+// A page refresh with a saved seat: say so straight away instead of flashing the menu.
+if (loadSession()) {
+    offlineSince = Date.now();
+    showReconnecting("Reconnecting to your game...");
 }

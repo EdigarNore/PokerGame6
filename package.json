@@ -3,7 +3,15 @@
   "version": "2.0.0",
   "description": "Niko Kadi - Kenyan card game (multiplayer)",
   "main": "server.js",
-  "scripts": { "start": "node server.js", "test": "node test.js" },
-  "dependencies": { "express": "^5.1.0", "socket.io": "^4.8.1" },
-  "devDependencies": { "socket.io-client": "^4.8.1" }
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test.js && node reconnect.test.js"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "socket.io": "^4.8.1"
+  },
+  "devDependencies": {
+    "socket.io-client": "^4.8.1"
+  }
 }

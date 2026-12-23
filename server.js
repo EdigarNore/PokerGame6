@@ -8,8 +8,17 @@ const Game = require('./game');
 
 const app = express();
 const server = http.createServer(app);
-const io = new Server(server);
+// A player whose connection drops keeps their seat, hand and turn for this long while the browser reconnects by itself.
+const GRACE_MS = Number(process.env.RECONNECT_GRACE_MS) || 60000;
+
+// Patient settings for slow or unstable networks: a late reply is not treated as a dead connection too quickly.
+const io = new Server(server, { pingInterval: 10000, pingTimeout: 30000 });
 const rooms = new Map();
+
+// Every player has a stable id (it survives reconnecting). Each player also has a private channel, so messages
+// for one player reach whichever connection they are using right now.
+const toPlayer = (pid) => io.to(`p:${pid}`);
+const pidOf = (socket) => socket.data.playerId;
 
 // Players are never told why a move was wrong, but the server console shows it (handy while testing).
 Game.setLogger((line) => console.log(`[${new Date().toLocaleTimeString()}] ${line}`));
@@ -17,18 +26,34 @@ Game.setLogger((line) => console.log(`[${new Date().toLocaleTimeString()}] ${lin
 // Only the /public folder is served, so server.js and node_modules are never exposed.
 app.use(express.static(path.join(__dirname, 'public')));
 
+function newPlayer(username, socket) {
+  return { username, socketId: socket.id, connected: true, disconnectedAt: null, timer: null };
+}
+
 function generateRoomCode() {
   let code;
   do { code = crypto.randomInt(10000000, 100000000).toString(); } while (rooms.has(code));
   return code;
 }
 
+function msLeft(p) {
+  return p.connected ? 0 : Math.max(0, GRACE_MS - (Date.now() - p.disconnectedAt));
+}
+
+// Players who lost their connection and are being waited for.
+function offlineList(room) {
+  return [...room.players.values()].filter((p) => !p.connected).map((p) => ({ username: p.username, msLeft: msLeft(p) }));
+}
+
 function getRoomInfo(room) {
   return {
     code: room.code,
     capacity: room.capacity,
+    graceMs: GRACE_MS,
     players: Array.from(room.players.entries()).map(([id, p]) => ({
       username: p.username,
+      connected: p.connected,
+      msLeft: msLeft(p),
       startingCardVote: room.startingCardVotes.get(id) || null,
     })),
   };
@@ -46,9 +71,10 @@ function emitRematchUpdate(room) {
 function startDealtGame(room, startingCards) {
   const players = [...room.players.entries()].map(([id, p]) => ({ id, username: p.username }));
   room.game = Game.startGame(players, startingCards);
+  room.lastOver = null;
   room.rematchVotes.clear();
   io.to(room.code).emit('game:started', { ...Game.publicState(room.game), startingCard: room.game.discard[0] });
-  for (const id of room.game.order) io.to(id).emit('game:private-hand', room.game.hands[id]);
+  for (const id of room.game.order) toPlayer(id).emit('game:private-hand', room.game.hands[id]);
 }
 
 // Everyone still in the room (at least two) has chosen to play again: deal a new game.
@@ -67,16 +93,17 @@ function broadcast(room, result = {}) {
   const g = room.game;
   if (!g) return;
   if (result.shuffled) io.to(room.code).emit('game:shuffle-start');
-  io.to(room.code).emit('game:state', { ...Game.publicState(g), activity: result.activity || null, sounds: result.sounds || [] });
-  for (const id of g.order) io.to(id).emit('game:private-hand', g.hands[id]);
-  for (const p of result.prompts || []) io.to(p.to).emit(p.event, p.payload);
+  io.to(room.code).emit('game:state', { ...Game.publicState(g), activity: result.activity || null, sounds: result.sounds || [], offline: offlineList(room) });
+  for (const id of g.order) toPlayer(id).emit('game:private-hand', g.hands[id]);
+  for (const p of result.prompts || []) toPlayer(p.to).emit(p.event, p.payload);
   if (result.roundOver) io.to(room.code).emit('game:round-over', result.roundOver);
   if (result.over) {
-    io.to(room.code).emit('game:over', {
+    room.lastOver = {
       winner: g.names[result.over.winner] || 'Nobody',
       method: result.over.method,
       detail: result.over.detail || '',
-    });
+    };
+    io.to(room.code).emit('game:over', room.lastOver);
     room.rematchVotes.clear();
     emitRematchUpdate(room);
   }
@@ -87,40 +114,67 @@ function act(socket, callback, fn) {
   const room = rooms.get(socket.data.roomCode);
   const reply = typeof callback === 'function' ? callback : () => {};
   if (!room || !room.game) return reply({ success: false, message: 'There is no active game.' });
-  const result = fn(room.game);
+  const result = fn(room.game, pidOf(socket));
   if (result.ok || result.penalty || result.activity) broadcast(room, result);
   reply({ success: !!result.ok, penalty: !!result.penalty, message: result.message || '' });
 }
 
-function removeFromRoom(socket) {
-  const code = socket.data.roomCode;
-  const room = rooms.get(code);
-  if (!room) return false;
-  const player = room.players.get(socket.id);
-  room.startingCardVotes.delete(socket.id);
-  room.rematchVotes.delete(socket.id);
-
-  if (room.voicePlayers?.delete(socket.id)) {
-
-      socket.to(code).emit("voice:peer-left", {
-          id: socket.id
-      });
-
-  }
-
-  room.players.delete(socket.id);
-  socket.leave(code);
-  delete socket.data.roomCode;
-  if (room.players.size === 0) { rooms.delete(code); return true; }
+// Take a player out of a room for good (they chose to leave, or their reconnect time ran out).
+function removePlayer(room, pid, why) {
+  const player = room.players.get(pid);
+  if (!player) return;
+  clearTimeout(player.timer);
+  room.startingCardVotes.delete(pid);
+  room.rematchVotes.delete(pid);
+  room.voiceMuted?.delete(pid);
+  if (room.voicePlayers?.delete(pid)) io.to(room.code).emit('voice:peer-left', { id: pid });
+  room.players.delete(pid);
+  if (room.players.size === 0) { rooms.delete(room.code); return; }
   if (room.game && room.game.status === 'over') {
     maybeStartRematch(room);
   } else if (room.game) {
-    const result = Game.removePlayer(room.game, socket.id);
-    result.activity = result.activity || `${player ? player.username : 'A player'} left the game`;
+    const result = Game.removePlayer(room.game, pid);
+    result.activity = why ? `${player.username} ${why}` : (result.activity || `${player.username} left the game`);
     broadcast(room, result);
   }
   updateRoom(room);
+}
+
+// The player pressed Leave: leave straight away.
+function removeFromRoom(socket) {
+  const room = rooms.get(socket.data.roomCode);
+  const pid = pidOf(socket);
+  if (!room || !room.players.has(pid)) return false;
+  socket.leave(room.code);
+  socket.leave(`p:${pid}`);
+  delete socket.data.roomCode;
+  delete socket.data.playerId;
+  removePlayer(room, pid);
   return true;
+}
+
+// The connection dropped (weak signal, switching networks, closed laptop, ...): keep the seat and wait.
+function markDisconnected(socket) {
+  const room = rooms.get(socket.data.roomCode);
+  const pid = pidOf(socket);
+  const player = room && room.players.get(pid);
+  if (!player || player.socketId !== socket.id) return;    // a newer connection already took over
+  player.connected = false;
+  player.disconnectedAt = Date.now();
+  clearTimeout(player.timer);
+  player.timer = setTimeout(() => {
+    if (room.players.get(pid) === player && !player.connected) {
+      removePlayer(room, pid, `was removed after being offline for over ${Math.round(GRACE_MS / 1000)} seconds`);
+    }
+  }, GRACE_MS);
+  if (player.timer.unref) player.timer.unref();
+  // their voice connection is dead too; they rejoin voice when they are back
+  if (room.voicePlayers?.delete(pid)) {
+    room.voiceMuted?.delete(pid);
+    io.to(room.code).emit('voice:peer-left', { id: pid });
+  }
+  if (room.game) broadcast(room, { activity: `${player.username} lost connection. Waiting up to ${Math.round(GRACE_MS / 1000)} seconds for them to come back` });
+  updateRoom(room);
 }
 
 io.on('connection', (socket) => {
@@ -141,11 +195,14 @@ io.on('connection', (socket) => {
     voicePlayers: new Set(),
     game: null
     };
-    room.players.set(socket.id, { username });
+    const playerId = crypto.randomUUID();
+    room.players.set(playerId, newPlayer(username, socket));
     rooms.set(code, room);
     socket.join(code);
+    socket.join(`p:${playerId}`);
     socket.data.roomCode = code;
-    callback({ success: true, room: getRoomInfo(room) });
+    socket.data.playerId = playerId;
+    callback({ success: true, room: getRoomInfo(room), playerId });
     updateRoom(room);
   });
 
@@ -163,10 +220,55 @@ io.on('connection', (socket) => {
     if ([...room.players.values()].some((p) => p.username.toLowerCase() === username.toLowerCase())) {
       return callback({ success: false, message: 'That username is already taken in this room.' });
     }
-    room.players.set(socket.id, { username });
+    const playerId = crypto.randomUUID();
+    room.players.set(playerId, newPlayer(username, socket));
     socket.join(code);
+    socket.join(`p:${playerId}`);
     socket.data.roomCode = code;
-    callback({ success: true, room: getRoomInfo(room) });
+    socket.data.playerId = playerId;
+    callback({ success: true, room: getRoomInfo(room), playerId });
+    updateRoom(room);
+  });
+
+  // The browser lost its connection (or the page was refreshed) and is back: give the player their seat again.
+  socket.on('room:rejoin', (data, callback) => {
+    const reply = typeof callback === 'function' ? callback : () => {};
+    const code = String(data?.code || '').trim();
+    const pid = String(data?.playerId || '');
+    const room = rooms.get(code);
+    const player = room && room.players.get(pid);
+    if (!room || !player) {
+      return reply({ success: false, message: 'Your seat is no longer available. The room closed, or you were offline for too long.' });
+    }
+    // another connection (for example a second tab) was still holding this seat: it steps aside
+    if (player.socketId && player.socketId !== socket.id) {
+      const old = io.sockets.sockets.get(player.socketId);
+      if (old) {
+        old.leave(room.code);
+        old.leave(`p:${pid}`);
+        delete old.data.roomCode;
+        delete old.data.playerId;
+        old.emit('session:replaced');
+      }
+    }
+    clearTimeout(player.timer);
+    player.connected = true;
+    player.disconnectedAt = null;
+    player.socketId = socket.id;
+    socket.data.roomCode = room.code;
+    socket.data.playerId = pid;
+    socket.join(room.code);
+    socket.join(`p:${pid}`);
+    reply({ success: true, room: getRoomInfo(room), username: player.username, playerId: pid, inGame: !!room.game });
+    if (room.game) {
+      broadcast(room, { activity: `${player.username} is back online` });
+      const prompt = Game.promptFor(room.game, pid);
+      if (prompt) socket.emit(prompt.event, prompt.payload);
+      if (room.game.status === 'over' && room.lastOver) {
+        socket.emit('game:over', room.lastOver);
+        emitRematchUpdate(room);
+      }
+    }
     updateRoom(room);
   });
 
@@ -180,7 +282,7 @@ io.on('connection', (socket) => {
     if (room.game) return reply({ success: false, message: 'The game has already started.' });
     const cards = Number(data?.cards);
     if (!Number.isInteger(cards) || cards < 3 || cards > 6) return reply({ success: false, message: 'Choose between 3 and 6 cards.' });
-    room.startingCardVotes.set(socket.id, cards);
+    room.startingCardVotes.set(pidOf(socket), cards);
     const votes = [...room.startingCardVotes.values()];
     if (votes.length === room.capacity && votes.every((v) => v === votes[0])) {
       startDealtGame(room, votes[0]);
@@ -190,19 +292,19 @@ io.on('connection', (socket) => {
   });
 
   socket.on('game:play-card', (data, callback) =>
-    act(socket, callback, (g) => Game.playCards(g, socket.id, Array.isArray(data?.cardIds) ? data.cardIds : [], { trend: data?.trend })));
+    act(socket, callback, (g, pid) => Game.playCards(g, pid, Array.isArray(data?.cardIds) ? data.cardIds : [], { trend: data?.trend })));
   socket.on('game:rematch', (callback) => {
     const reply = typeof callback === 'function' ? callback : () => {};
     const room = rooms.get(socket.data.roomCode);
     if (!room || !room.game || room.game.status !== 'over') return reply({ success: false, message: 'The game is not over yet.' });
-    room.rematchVotes.add(socket.id);
+    room.rematchVotes.add(pidOf(socket));
     maybeStartRematch(room);
     reply({ success: true });
   });
-  socket.on('game:draw-card', (callback) => act(socket, callback, (g) => Game.drawCards(g, socket.id)));
-  socket.on('game:niko-kadi', (callback) => act(socket, callback, (g) => Game.declareNiko(g, socket.id)));
-  socket.on('game:demand-respond', (data, callback) => act(socket, callback, (g) => Game.demandRespond(g, socket.id, data)));
-  socket.on('game:demand-choose', (data, callback) => act(socket, callback, (g) => Game.demandChoose(g, socket.id, data)));
+  socket.on('game:draw-card', (callback) => act(socket, callback, (g, pid) => Game.drawCards(g, pid)));
+  socket.on('game:niko-kadi', (callback) => act(socket, callback, (g, pid) => Game.declareNiko(g, pid)));
+  socket.on('game:demand-respond', (data, callback) => act(socket, callback, (g, pid) => Game.demandRespond(g, pid, data)));
+  socket.on('game:demand-choose', (data, callback) => act(socket, callback, (g, pid) => Game.demandChoose(g, pid, data)));
 
 
   // ===============================
@@ -218,7 +320,7 @@ io.on('connection', (socket) => {
 
     const room = rooms.get(socket.data.roomCode);
 
-    if (!room || !room.players.has(socket.id)) {
+    if (!room || !room.players.has(pidOf(socket))) {
       return reply({
         success: false,
         message: 'You must be inside a room first.'
@@ -237,12 +339,12 @@ io.on('connection', (socket) => {
         username: room.players.get(id).username
       }));
 
-    room.voicePlayers.add(socket.id);
+    room.voicePlayers.add(pidOf(socket));
 
     // Notify existing voice participants
     socket.to(room.code).emit('voice:peer-joined', {
-      id: socket.id,
-      username: room.players.get(socket.id).username
+      id: pidOf(socket),
+      username: room.players.get(pidOf(socket)).username
     });
 
     reply({
@@ -260,12 +362,12 @@ io.on('connection', (socket) => {
 
     if (!room || !room.voicePlayers) return;
 
-    if (!room.voicePlayers.has(socket.id)) return;
+    if (!room.voicePlayers.has(pidOf(socket))) return;
 
-    room.voicePlayers.delete(socket.id);
+    room.voicePlayers.delete(pidOf(socket));
 
     socket.to(room.code).emit('voice:peer-left', {
-      id: socket.id
+      id: pidOf(socket)
     });
 
   });
@@ -278,7 +380,7 @@ io.on('connection', (socket) => {
 
     if (!room || !room.voicePlayers) return;
 
-    if (!room.voicePlayers.has(socket.id)) return;
+    if (!room.voicePlayers.has(pidOf(socket))) return;
 
     const targetId = data?.targetId;
 
@@ -289,7 +391,7 @@ io.on('connection', (socket) => {
     if (!room.players.has(targetId)) return;
 
     const payload = {
-      senderId: socket.id
+      senderId: pidOf(socket)
     };
 
     if (eventName === 'voice:offer' ||
@@ -309,7 +411,7 @@ io.on('connection', (socket) => {
 
     }
 
-    io.to(targetId).emit(eventName, payload);
+    toPlayer(targetId).emit(eventName, payload);
 
   }
 
@@ -331,11 +433,11 @@ io.on('connection', (socket) => {
     const done = removeFromRoom(socket);
     if (typeof callback === 'function') callback({ success: done });
   });
-  socket.on('disconnect', () => { removeFromRoom(socket); });
+  socket.on('disconnect', () => { markDisconnected(socket); });
 });
 
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, "0.0.0.0", () => {
     console.log(`Kadi server running on port ${PORT}`);
 });
-module.exports = { server, io, rooms, broadcast };
+module.exports = { server, io, rooms, broadcast, GRACE_MS };

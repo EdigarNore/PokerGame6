@@ -28,3 +28,13 @@ tenser one during the game; there are sound effects for playing cards, attacks (
 cards, cancelling or kicking back an attack, jumps, question cards, aces, wrong moves, Niko Kadi, double demand, opposing a win,
 round wins, being knocked out, winning and losing, plus a soft ping when it becomes your turn. The ♫ and 🔊 buttons switch the
 music and the effects on and off (remembered between visits). Browsers only allow sound after the first click or tap.
+
+## Staying connected (weak or lost networks)
+- Your seat is saved in the browser tab. If the connection drops, the page reconnects by itself and puts you back in the same
+  game with the same cards, even after a page refresh. Everyone else sees "Val lost connection. Waiting 47s..." and a RECONNECTING tag.
+- The server holds your seat for 60 seconds (set `RECONNECT_GRACE_MS` on the host to change it). After that you are removed, as if
+  you had left. Pressing "Leave Game" always removes you immediately.
+- If it is the offline player's turn, the game waits for them until the time runs out. Voice chat reconnects with the same microphone.
+- Slow networks are tolerated: the server waits up to 30 seconds for a late reply before treating a connection as dropped.
+- Rooms live in the server's memory, so a server restart or redeploy ends all rooms (players are told when they come back).
+- `npm test` runs the rule tests and the network-drop tests.
