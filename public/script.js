@@ -117,25 +117,15 @@ function updateVoiceStatus(message, connected) {
 
 function updateSpeakingIndicator(peerId, speaking) {
 
-    const username = voicePeerUsernames.get(peerId);
+    const opponent = opponentsArea.querySelector(
+        `.opponent-player[data-player-id="${peerId}"]`
+    );
 
-    if (!username) {
+    if (!opponent) {
         return;
     }
 
-    const opponents = opponentsArea.querySelectorAll(".opponent-player");
-
-    opponents.forEach(function(opponent) {
-
-        const nameElement = opponent.querySelector("strong");
-
-        if (nameElement && nameElement.textContent === username) {
-
-            opponent.classList.toggle("speaking", speaking);
-
-        }
-
-    });
+    opponent.classList.toggle("speaking", speaking);
 
 }
 
@@ -210,6 +200,15 @@ function createVoicePeer(peerId, username, shouldOffer) {
 
     const peer = new RTCPeerConnection(voiceConfiguration);
 
+    console.log("VOICE: Creating peer connection:", {
+         peerId: peerId,
+         shouldOffer: shouldOffer,
+         hasLocalStream: !!localVoiceStream,
+         tracks: localVoiceStream
+            ? localVoiceStream.getAudioTracks().length
+            : 0
+    });
+
     voicePeers.set(peerId, peer);
 
     // Send our microphone audio
@@ -223,38 +222,66 @@ function createVoicePeer(peerId, username, shouldOffer) {
 
     }
 
-    // Receive the other player's audio
-    peer.ontrack = function(event) {
+   // Receive the other player's audio
+peer.ontrack = function(event) {
 
-        let audio = voiceAudioElements.get(peerId);
+    console.log("VOICE: Incoming audio from:", peerId);
 
-        if (!audio) {
+    const remoteTrack = event.track;
 
-            audio = document.createElement("audio");
+    console.log("VOICE: Track details:", {
+        kind: remoteTrack.kind,
+        enabled: remoteTrack.enabled,
+        muted: remoteTrack.muted,
+        readyState: remoteTrack.readyState
+    });
 
-            audio.autoplay = true;
-            audio.playsInline = true;
+    let audio = voiceAudioElements.get(peerId);
 
-            document.body.appendChild(audio);
+    if (!audio) {
 
-            voiceAudioElements.set(peerId, audio);
+        audio = document.createElement("audio");
 
-        }
+        audio.autoplay = true;
+        audio.playsInline = true;
 
-        audio.srcObject = event.streams[0];
+        document.body.appendChild(audio);
 
-        monitorVoiceActivity(peerId, event.streams[0]);
+        voiceAudioElements.set(peerId, audio);
 
-        audio.volume = 1;
+    }
 
-        audio.play().catch(function(error) {
+    audio.srcObject = event.streams[0];
+    audio.volume = 1;
+    audio.muted = false;
 
-            console.warn("Voice playback needs user interaction:", error);
+    monitorVoiceActivity(peerId, event.streams[0]);
+
+    audio.play()
+        .then(function() {
+
+            console.log("VOICE: Playback successful for:", peerId);
+
+        })
+        .catch(function(error) {
+
+            console.error("VOICE: Playback failed:", peerId, error);
 
         });
 
+    remoteTrack.onmute = function() {
+        console.warn("VOICE: Remote track muted:", peerId);
     };
 
+    remoteTrack.onunmute = function() {
+        console.log("VOICE: Remote track unmuted:", peerId);
+    };
+
+    remoteTrack.onended = function() {
+        console.warn("VOICE: Remote track ended:", peerId);
+    };
+
+};
     // Exchange network connection candidates
     peer.onicecandidate = function(event) {
 
@@ -1140,14 +1167,13 @@ function renderOpponents(players, currentPlayer) {
 
         const opponent = document.createElement("div");
         opponent.className = "opponent-player " + positions[opponents.length][index];
+
+        opponent.dataset.playerId = player.id;
+
         opponent.classList.toggle("active-turn", player.username === currentPlayer);
         opponent.classList.toggle("offline", isOffline(player.username));
-        const isSpeaking = [...voicePeerUsernames.entries()].some(function(entry) {
 
-             return entry[1] === player.username &&
-                 voiceSpeakingPeers.get(entry[0]);
-
-        });
+        const isSpeaking = voiceSpeakingPeers.get(player.id) === true;
 
         opponent.classList.toggle("speaking", isSpeaking);
 

@@ -650,7 +650,13 @@ function publicState(g) {
     drawPileCount: g.deck.length, discardPileCount: g.discard.length,
     direction: g.direction, status: g.status, round: g.round,
     pending: g.pending ? { amount: g.pending.amount } : null,
-    players: g.order.map((id) => ({ username: nm(g, id), cardCount: g.hands[id].length, niko: g.niko[id] !== undefined })),
+    players: g.order.map((id) => ({
+        id,
+        username: nm(g, id),
+        cardCount: g.hands[id].length,
+        niko: g.niko[id] !== undefined
+    })),
+    
     eliminated: g.eliminated.map((id) => nm(g, id)),
   };
 }
