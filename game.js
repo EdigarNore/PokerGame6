@@ -47,8 +47,9 @@ function dealRound(g, ids) {
   for (let i = 0; i < g.startingCards; i++) for (const id of ids) g.hands[id].push(deck.pop());
   const [first] = deck.splice(deck.findIndex((c) => ORDINARY.includes(c.rank)), 1);
   Object.assign(g, {
-    deck, discard: [first], trend: first.suit, direction: 1,
-    pending: null, status: 'playing', demand: null, oppose: null, niko: {}, lastMove: {},
+      deck, discard: [first], trend: first.suit, direction: 1,
+      pending: null, status: 'playing', demand: null, oppose: null, niko: {}, lastMove: {},
+      previousTopCard: null, recentPlay: [],
   });
 }
 
@@ -187,6 +188,9 @@ function classify(g, cards) {
 }
 
 function removeFromHand(g, id, cards) {
+  g.previousTopCard = top(g);
+  g.recentPlay = cards.slice();
+
   const ids = new Set(cards.map((c) => c.id));
   g.hands[id] = g.hands[id].filter((c) => !ids.has(c.id));
   g.discard.push(...cards);
@@ -202,7 +206,7 @@ function wrongPlay(g, id, reason = 'not allowed', cards = []) {
   setCurrent(g, seatFrom(g, id, 1));
   return fail(`Wrong move! You pick ${plural(drawn, 'card')} and your turn ends.`, {
     penalty: true,
-    activity: `${nm(g, id)} made a wrong move and picked ${plural(drawn, 'card')}`,
+    activity: `${nm(g, id)} made a wrong move because ${reason}. They picked ${plural(drawn, 'card')}`,
     shuffled: takeShuffled(g),
     sounds: [{ n: 'wrong' }],
   });
@@ -361,16 +365,16 @@ function playNormal(g, id, picked, opts) {
   const cards = questionsFirst(picked);
   const move = classify(g, cards);
   if (move.error) return wrongPlay(g, id, move.error, cards);
-  // Emptying your hand needs winning cards and a Niko Kadi call made in an earlier turn.
-  if (!winAllowed(g, id, cards, move)) {
-    const calledAt = g.niko[id];
-    return wrongPlay(g, id, !move.winning
-      ? 'you cannot finish the game on supporting cards'
-      : calledAt === undefined ? 'Niko Kadi was not called before the winning move' : 'Niko Kadi was called in this same turn', cards);
-  }
+
+  // Separate the ability to play from the ability to win.
+  const isLastCard = cards.length === g.hands[id].length;
+  const calledAt = g.niko[id];
+  const canWin = !isLastCard ||
+    (move.winning && calledAt !== undefined && calledAt < g.turn);
 
   removeFromHand(g, id, cards);
   (g.lastMove = g.lastMove || {})[id] = cards.slice();
+
   const last = cards[cards.length - 1];
   let activity = `${nm(g, id)} played ${cards.map(label).join(', ')}`;
   let skip = 0;
@@ -378,38 +382,72 @@ function playNormal(g, id, picked, opts) {
   switch (move.type) {
     case 'ordinary':
     case 'question': g.trend = last.suit; break;
+
     case 'questionDrop': {
       g.trend = last.suit;
       const drawn = drawInto(g, id, 1);
       activity += ` with no answer and picks ${plural(drawn, 'card')}`;
       break;
     }
+
     case 'attack':
       if (move.changesTrend) g.trend = last.suit;
       g.pending = { amount: move.amount, from: id };
       activity += ` - next player picks ${move.amount}`;
       break;
-    case 'jump': g.trend = last.suit; skip = move.n; activity += ` - skips ${plural(move.n, 'player')}`; break;
+
+    case 'jump':
+      g.trend = last.suit;
+      skip = move.n;
+      activity += ` - skips ${plural(move.n, 'player')}`;
+      break;
+
     case 'kick':
       g.trend = last.suit;
       if (move.n % 2 === 1) g.direction *= -1;
       activity += move.n % 2 === 1 ? ' - direction reversed' : '';
       break;
+
     case 'ace':
       g.trend = SUITS.includes(opts.trend) ? opts.trend : last.suit;
       activity += ` - trend is now ${g.trend}`;
       break;
   }
 
-  if (g.hands[id].length === 0) return startWin(g, id, 'Niko Kadi');
+  if (g.hands[id].length === 0 && canWin) {
+    return startWin(g, id, 'Niko Kadi');
+  }
+
+  // A final winning card without an earlier Niko call is accepted,
+  // but the player cannot win and must continue playing.
+  if (g.hands[id].length === 0 && isLastCard && move.winning) {
+    activity += ` - ${nm(g, id)} cannot win because they didn't call Niko Kadi`;
+  }
+
   refreshNiko(g, id);
-  const SOUND = { ordinary: 'play', question: 'question', questionDrop: 'questionDrop', jump: 'jump', kick: 'kick', ace: 'ace' };
+
+  const SOUND = {
+    ordinary: 'play',
+    question: 'question',
+    questionDrop: 'questionDrop',
+    jump: 'jump',
+    kick: 'kick',
+    ace: 'ace'
+  };
+
   const sound = move.type === 'attack'
     ? { n: 'attack', target: nm(g, seatFrom(g, id, 1)), big: move.amount >= 5 }
     : { n: SOUND[move.type] };
+
   setCurrent(g, seatFrom(g, id, 1 + skip));
+
   const res = ok({ activity, shuffled: takeShuffled(g) });
-  return withSounds(res, sound, ...(move.type === 'questionDrop' ? [{ n: 'pick' }] : []));
+
+  return withSounds(
+    res,
+    sound,
+    ...(move.type === 'questionDrop' ? [{ n: 'pick' }] : [])
+  );
 }
 
 function playAgainstPending(g, id, cards, opts) {
@@ -419,7 +457,7 @@ function playAgainstPending(g, id, cards, opts) {
   // Once an attack is running, ANY attack card (2, 3 or Joker, any colour) can be stacked.
   const stack = cards.every((c) => ATTACK_VALUE[c.rank] !== undefined);
   if (!allA && !allK && !stack) return wrongPlay(g, id, 'under an attack only an Ace, a King or attack cards (2, 3, Joker) are allowed', cards);
-  if (cards.length === g.hands[id].length) return wrongPlay(g, id, 'you cannot finish the game on supporting cards', cards);
+ 
   removeFromHand(g, id, cards);
   const last = cards[cards.length - 1];
   let activity;
@@ -505,6 +543,10 @@ function advanceDemand(g) {
     const i = h.findIndex((c) => c.rank === d.card.rank && c.suit === d.card.suit);
     if (i !== -1) {
       const [c] = h.splice(i, 1);
+
+      g.previousTopCard = top(g);
+      g.recentPlay = [c];
+
       g.discard.push(c);
       g.trend = c.suit;
       const drawn = DOUBLE_DEMAND_PENALTY ? drawInto(g, d.demander, DOUBLE_DEMAND_PENALTY) : 0;
@@ -645,7 +687,10 @@ function label(c) { return c.rank === 'JOKER' ? `${c.color} Joker` : `${c.rank} 
 
 function publicState(g) {
   return {
-    topCard: top(g), currentTrend: g.trend,
+    topCard: top(g),
+    previousTopCard: g.previousTopCard || null,
+    recentPlay: g.recentPlay || [],
+    currentTrend: g.trend,
     currentPlayer: nm(g, g.current),
     drawPileCount: g.deck.length, discardPileCount: g.discard.length,
     direction: g.direction, status: g.status, round: g.round,
@@ -656,7 +701,7 @@ function publicState(g) {
         cardCount: g.hands[id].length,
         niko: g.niko[id] !== undefined
     })),
-    
+
     eliminated: g.eliminated.map((id) => nm(g, id)),
   };
 }

@@ -847,6 +847,29 @@ body.in-game .app-container {
     gap: 2px;
 }
 
+.played-cards-display {
+    position: relative;
+    width: calc(var(--card-w, 90px) + 90px);
+    height: var(--card-h, 130px);
+    display: flex;
+    justify-content: center;
+    align-items: flex-start;
+}
+
+.played-cards-display .playing-card {
+    position: absolute;
+    left: 50%;
+    top: 0;
+    margin: 0;
+    transform-origin: bottom center;
+}
+
+#previous-played-card {
+    z-index: 1;
+    transform: translate(-105%, 6px) rotate(-7deg);
+    opacity: 0.85;
+}
+
 .draw-pile > span,
 .discard-pile > span {
     color: #c4cfc7;
@@ -865,6 +888,9 @@ body.in-game .app-container {
     font-weight: bold;
     text-align: center;
     pointer-events: none;
+}
+.turn-indicator {
+    margin-top: 8px;
 }
 
 .game-activity {

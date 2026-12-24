@@ -782,8 +782,9 @@ socket.on("disconnect", function() {
 });
 
 const currentTrendDisplay = document.getElementById("current-trend");
+const playedCardsDisplay = document.getElementById("played-cards-display");
+const previousPlayedCard = document.getElementById("previous-played-card");
 const topPlayedCard = document.getElementById("top-played-card");
-
 const playerHand = document.getElementById("player-hand");
 
 let selectedCards = [];
@@ -1224,23 +1225,109 @@ function renderOpponents(players, currentPlayer) {
 // GAME DISPLAY
 // ===============================
 
-function renderTopCard(card) {
+function renderCardFace(element, card) {
+
+    if (!card) {
+        element.innerHTML = "";
+        return;
+    }
 
     if (card.rank === "JOKER") {
-        topPlayedCard.className = "playing-card " + (card.color === "Red" ? "red-card" : "black-card");
-        topPlayedCard.innerHTML =
+        element.className = "playing-card " +
+            (card.color === "Red" ? "red-card" : "black-card");
+
+        element.innerHTML =
             '<span class="card-corner top-corner">JOKER</span>' +
             '<span class="card-symbol">★</span>' +
             '<span class="card-corner bottom-corner">JOKER</span>';
+
         return;
     }
 
     const symbol = SUIT_SYMBOLS[card.suit];
-    topPlayedCard.className = "playing-card " + (cardIsRed(card) ? "red-card" : "black-card");
-    topPlayedCard.innerHTML =
-        '<span class="card-corner top-corner">' + card.rank + "<br>" + symbol + "</span>" +
+
+    element.className = "playing-card " +
+        (cardIsRed(card) ? "red-card" : "black-card");
+
+    element.innerHTML =
+        '<span class="card-corner top-corner">' +
+        card.rank + "<br>" + symbol + "</span>" +
         '<span class="card-symbol">' + symbol + "</span>" +
-        '<span class="card-corner bottom-corner">' + card.rank + "<br>" + symbol + "</span>";
+        '<span class="card-corner bottom-corner">' +
+        card.rank + "<br>" + symbol + "</span>";
+}
+
+function renderPlayedCards(game) {
+
+    // Remove cards from the previous fan.
+    playedCardsDisplay.querySelectorAll(".recent-play-card").forEach(card => {
+        card.remove();
+    });
+
+    const cards = game.recentPlay && game.recentPlay.length
+        ? game.recentPlay
+        : [game.topCard];
+
+    // Show the previous top card underneath the new play.
+    if (game.previousTopCard && game.recentPlay && game.recentPlay.length) {
+        previousPlayedCard.style.display = "block";
+        renderCardFace(previousPlayedCard, game.previousTopCard);
+    } else {
+        previousPlayedCard.style.display = "none";
+    }
+
+    const fanCards = [];
+
+    // Create the additional cards in the fan.
+    cards.forEach((card, index) => {
+
+        let cardElement;
+
+        if (index === cards.length - 1) {
+            cardElement = topPlayedCard;
+        } else {
+            cardElement = document.createElement("div");
+            cardElement.className = "playing-card recent-play-card";
+            playedCardsDisplay.insertBefore(cardElement, topPlayedCard);
+        }
+        
+        renderCardFace(cardElement, card);
+
+       if (index !== cards.length - 1) {
+           cardElement.classList.add("recent-play-card");
+       }
+
+       fanCards.push(cardElement);
+       
+    });
+
+    // Arrange the cards in a fan.
+    const cardWidth = topPlayedCard.offsetWidth || 90;
+    const cardHeight = topPlayedCard.offsetHeight || 130;
+    const spacing = cardWidth * 0.36;
+    const count = fanCards.length;
+    previousPlayedCard.style.transform = count === 1
+    ? "translate(-68%, 6px) rotate(-7deg)"
+    : "translate(-100%, 6px) rotate(-7deg)";
+
+    fanCards.forEach((card, index) => {
+
+        const position = index - (count - 1) / 2;
+        const horizontalOffset = position * spacing;
+        const angle = position * 5;
+        const verticalOffset = Math.abs(position) * 2;
+
+        card.style.display = "block";
+        card.style.position = "absolute";
+        card.style.left = "50%";
+        card.style.top = "0";
+        card.style.transform =
+            "translate(" + (horizontalOffset - cardWidth / 2) +
+            "px, " + verticalOffset + "px) rotate(" + angle + "deg)";
+
+        card.style.transformOrigin = "bottom center";
+        card.style.zIndex = String(index + 2);
+    });
 }
 
 function showNotification(message, duration = 3000) {
@@ -1277,7 +1364,7 @@ function applyGameState(game) {
     if (game.offline) { setOffline(game.offline); }
     if (game.sounds) { playSoundsForState(game); }
 
-    renderTopCard(game.topCard);
+    renderPlayedCards(game);
 
     currentTrendDisplay.textContent =
         SUIT_SYMBOLS[game.currentTrend] + " " + game.currentTrend.toUpperCase() +
