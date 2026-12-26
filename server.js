@@ -18,6 +18,56 @@ const rooms = new Map();
 // Every player has a stable id (it survives reconnecting). Each player also has a private channel, so messages
 // for one player reach whichever connection they are using right now.
 const toPlayer = (pid) => io.to(`p:${pid}`);
+
+// ---------------------------------------------------------------------------------------------
+// Voice chat network settings.
+// STUN is always used (it lets most players connect directly). Some networks, especially mobile data with
+// carrier-grade NAT, cannot connect directly: those players need a TURN relay. Set ONE of these on your host
+// (for example in Render's Environment tab) to turn the relay on:
+//   1) TURN_URL (comma separated), TURN_USERNAME, TURN_CREDENTIAL      a TURN server you already have
+//   2) TURN_CREDENTIALS_URL                                           a web address that returns the ice servers as JSON,
+//        for example Metered: https://YOURAPP.metered.live/api/v1/turn/credentials?apiKey=YOUR_KEY
+// The page never contains the passwords; it asks the server for them.
+// ---------------------------------------------------------------------------------------------
+const STUN_SERVERS = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' },
+];
+let turnCache = { at: 0, servers: [] };
+
+async function loadTurnServers() {
+  const servers = [];
+  if (process.env.TURN_URL) {
+    servers.push({
+      urls: process.env.TURN_URL.split(',').map((u) => u.trim()).filter(Boolean),
+      username: process.env.TURN_USERNAME || '',
+      credential: process.env.TURN_CREDENTIAL || '',
+    });
+  }
+  if (process.env.TURN_CREDENTIALS_URL && typeof fetch === 'function') {
+    if (Date.now() - turnCache.at < 10 * 60 * 1000 && turnCache.servers.length) {
+      servers.push(...turnCache.servers);
+    } else {
+      try {
+        const response = await fetch(process.env.TURN_CREDENTIALS_URL, { signal: AbortSignal.timeout(5000) });
+        const list = await response.json();
+        const fetched = (Array.isArray(list) ? list : list.iceServers || []).filter((s) => s && s.urls);
+        turnCache = { at: Date.now(), servers: fetched };
+        servers.push(...fetched);
+      } catch (error) {
+        console.error('Could not load TURN credentials:', error.message);
+        servers.push(...turnCache.servers);
+      }
+    }
+  }
+  return servers;
+}
+
+app.get('/api/ice', async (req, res) => {
+  const turn = await loadTurnServers();
+  res.set('Cache-Control', 'no-store');
+  res.json({ iceServers: [...STUN_SERVERS, ...turn], relay: turn.length > 0 });
+});
 const pidOf = (socket) => socket.data.playerId;
 
 // Players are never told why a move was wrong, but the server console shows it (handy while testing).
@@ -53,7 +103,9 @@ function getRoomInfo(room) {
     players: Array.from(room.players.entries()).map(([id, p]) => ({
       username: p.username,
       connected: p.connected,
-      msLeft: msLeft(p),
+            msLeft: msLeft(p),
+      inVoice: !!(room.voicePlayers && room.voicePlayers.has(id)),
+      voiceMuted: !!(room.voiceMuted && room.voiceMuted.has(id)),
       startingCardVote: room.startingCardVotes.get(id) || null,
     })),
   };
@@ -192,7 +244,8 @@ io.on('connection', (socket) => {
     players: new Map(),
     startingCardVotes: new Map(),
     rematchVotes: new Set(),
-    voicePlayers: new Set(),
+        voicePlayers: new Set(),
+    voiceMuted: new Set(),
     game: null
     };
     const playerId = crypto.randomUUID();
@@ -331,12 +384,22 @@ io.on('connection', (socket) => {
       room.voicePlayers = new Set();
     }
 
+        const me = pidOf(socket);
+
+    // Already marked as in voice (a second tap, or an old session): start clean so nobody keeps a dead connection
+    if (room.voicePlayers.has(me)) {
+      room.voicePlayers.delete(me);
+      if (room.voiceMuted) room.voiceMuted.delete(me);
+      socket.to(room.code).emit('voice:peer-left', { id: me });
+    }
+
     // Get existing voice participants before adding this player
     const existingPeers = [...room.voicePlayers]
-      .filter(id => room.players.has(id))
+      .filter(id => id !== me && room.players.has(id))
       .map(id => ({
         id,
-        username: room.players.get(id).username
+        username: room.players.get(id).username,
+        muted: !!(room.voiceMuted && room.voiceMuted.has(id))
       }));
 
     room.voicePlayers.add(pidOf(socket));
@@ -348,9 +411,12 @@ io.on('connection', (socket) => {
     });
 
     reply({
-      success: true,
+            success: true,
       peers: existingPeers
     });
+
+    // everyone can now see who is in voice chat (and who is muted)
+    updateRoom(room);
 
   });
 
@@ -364,11 +430,30 @@ io.on('connection', (socket) => {
 
     if (!room.voicePlayers.has(pidOf(socket))) return;
 
-    room.voicePlayers.delete(pidOf(socket));
+        room.voicePlayers.delete(pidOf(socket));
+    if (room.voiceMuted) room.voiceMuted.delete(pidOf(socket));
 
     socket.to(room.code).emit('voice:peer-left', {
       id: pidOf(socket)
     });
+
+    updateRoom(room);
+
+  });
+
+  // A player mutes or unmutes their microphone: everyone gets to see it, so nobody wonders why they cannot hear them
+  socket.on('voice:state', (data) => {
+
+    const room = rooms.get(socket.data.roomCode);
+
+    if (!room || !room.voicePlayers || !room.voicePlayers.has(pidOf(socket))) return;
+
+    if (!room.voiceMuted) room.voiceMuted = new Set();
+
+    if (data && data.muted) room.voiceMuted.add(pidOf(socket));
+    else room.voiceMuted.delete(pidOf(socket));
+
+    updateRoom(room);
 
   });
 

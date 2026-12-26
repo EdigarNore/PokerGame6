@@ -1395,3 +1395,117 @@ body.in-game .sound-controls.floating {
     border-radius: 999px;
     padding: 1px 8px;
 }
+
+
+/* ===============================
+   MICROPHONE: MUTED LOOK, REMINDER, AND WHO-IS-IN-VOICE BADGES
+================================ */
+.voice-toggle-btn.muted::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 14%;
+    width: 2px;
+    height: 72%;
+    background: #ff6b6b;
+    transform: translateX(-50%) rotate(45deg);
+}
+
+.voice-toggle-btn.muted {
+    border-color: #ff6b6b;
+    color: #ff9b9b;
+}
+
+.voice-toggle-btn.nudge {
+    animation: mic-nudge 0.7s ease-in-out infinite;
+}
+
+@keyframes mic-nudge {
+    0%, 100% { box-shadow: 0 0 0 0 rgba(255, 107, 107, 0.9); }
+    50% { box-shadow: 0 0 0 9px rgba(255, 107, 107, 0); }
+}
+
+.lobby-voice {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 6px 0 10px;
+    color: #c4cfc7;
+    font-size: 13px;
+}
+
+.opponent-avatar {
+    position: relative;
+}
+
+.opponent-player.in-voice .opponent-avatar::after {
+    content: "\1F3A4";
+    position: absolute;
+    right: -6px;
+    bottom: -4px;
+    width: 15px;
+    height: 15px;
+    border-radius: 50%;
+    background: #1e9e55;
+    font-size: 9px;
+    line-height: 15px;
+    text-align: center;
+}
+
+.opponent-player.voice-muted .opponent-avatar::after {
+    content: "\1F507";
+    background: #b3122a;
+}
+
+
+/* ===============================
+   VOICE CHECK WINDOW
+================================ */
+.voice-check-summary {
+    margin: 4px 0 8px;
+    color: #f5f5f5;
+    font-size: 14px;
+    line-height: 1.4;
+}
+
+.voice-meter {
+    height: 8px;
+    margin: 0 0 12px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.12);
+    overflow: hidden;
+}
+
+.voice-meter-fill {
+    height: 100%;
+    width: 0;
+    background: #36d17c;
+    transition: width 0.12s linear;
+}
+
+.voice-check-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-bottom: 8px;
+    text-align: left;
+}
+
+.voice-check-row {
+    padding: 8px 10px;
+    border-radius: 8px;
+    border-left: 4px solid #ff6b6b;
+    background: rgba(255, 255, 255, 0.06);
+    font-size: 13px;
+    line-height: 1.35;
+}
+
+.voice-check-row.good { border-left-color: #36d17c; }
+.voice-check-row strong { display: block; color: #f5d778; margin-bottom: 2px; }
+
+/* short windows: slightly smaller cards so four or more players still fit without overlapping */
+@media (max-height: 640px) {
+    .game-screen.active {
+        --card-w: clamp(40px, min(14vw, 11dvh), 92px);
+    }
+}

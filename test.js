@@ -147,15 +147,17 @@ t('wrong play = exactly one penalty card and turn passes', () => {
   const g = mk({ a: [C('9', S), C('4', D)], b: [C('4', S)] });
   const r = G.playCards(g, 'a', ids(C('9', S))); assert(r.penalty); assert.strictEqual(g.hands.a.length, 3); assert.strictEqual(g.current, 'b');
 });
-t('trying to win without calling Niko Kadi, or on the same turn, is a wrong move', () => {
-  const g = mk({ a: [C('7', H), C('9', D)], b: [C('4', S), C('6', S)] }); g.hands.a = [C('7', H)];
-  assert(G.playCards(g, 'a', ids(C('7', H))).penalty); assert.strictEqual(g.hands.a.length, 2);
-  const g2 = mk({ a: [C('7', H)], b: [C('4', S), C('6', S)] }); G.declareNiko(g2, 'a');
-  assert(G.playCards(g2, 'a', ids(C('7', H))).penalty);
+t('playing the last winning card without an earlier Niko Kadi is accepted, but it does not win', () => {
+  const g = mk({ a: [C('7', H)], b: [C('4', S), C('6', S)] });
+  const r = G.playCards(g, 'a', ids(C('7', H)));
+  assert(r.ok && !r.penalty && !r.over && !r.roundOver && g.status === 'playing', 'no win and no penalty');
+  assert.strictEqual(g.hands.a.length, 0); assert.strictEqual(g.current, 'b'); assert(/cannot win/.test(r.activity), r.activity);
+  const g2 = mk({ a: [C('7', H)], b: [C('4', S), C('6', S)] }); G.declareNiko(g2, 'a');   // called in this same turn: still too early
+  const r2 = G.playCards(g2, 'a', ids(C('7', H))); assert(r2.ok && !r2.over && !r2.roundOver);
 });
-t('cannot finish on a special card (wrong move)', () => {
+t('a special card as the last card is accepted but never wins', () => {
   const g = mk({ a: [C('K', H)], b: [C('4', S)] }); g.niko.a = 1;
-  assert(G.playCards(g, 'a', ids(C('K', H))).penalty);
+  const r = G.playCards(g, 'a', ids(C('K', H))); assert(r.ok && !r.over && !r.roundOver && g.hands.a.length === 0);
 });
 
 // ---- winning, rounds, elimination ----
@@ -223,10 +225,10 @@ t('the call is dropped once you no longer hold any winning card', () => {
   const g = mk({ a: [C('7', H), C('A', S)], b: [C('4', S)], c: [C('6', S)] }, C('5', H)); G.declareNiko(g, 'a');
   assert(G.playCards(g, 'a', ids(C('7', H))).ok); assert.strictEqual(g.niko.a, undefined);
 });
-t('cannot finish on supporting cards only (A, 2, 3, 8, J, K, Q, Joker) even after calling', () => {
+t('supporting cards (A, 2, 3, 8, J, K, Q, Joker) as the last card never win, even after calling Niko Kadi', () => {
   for (const card of [C('A', H), C('2', H), C('3', H), C('J', H), C('K', H), C('Q', H), C('8', H), C('JOKER', 'Red')]) {
     const g = mk({ a: [card], b: [C('4', S)] }); g.niko.a = 1;
-    assert(G.playCards(g, 'a', ids(card)).penalty, card.rank);
+    const r = G.playCards(g, 'a', ids(card)); assert(!r.over && !r.roundOver && g.status !== 'over', card.rank);
   }
 });
 
@@ -258,10 +260,10 @@ t('a win states the exact cards it was made with', () => {
   const g2 = mk({ a: [C('A', S), C('7', H)], b: [C('4', S)] }); g2.niko.a = 1;
   assert.strictEqual(G.playCards(g2, 'a', ids(C('A', S), C('7', H))).over.detail, 'A of Spades + 7 of Hearts');
 });
-t('an Ace as the last card can never win (alone or with other Aces), even after calling Niko Kadi', () => {
+t('an Ace as the last card (alone or with other Aces) can never win, even after calling Niko Kadi', () => {
   for (const hand of [[C('A', H)], [C('A', H), C('A', D)], [C('A', S)], [C('A', S), C('A', H)]]) {
     const g = mk({ a: hand, b: [C('4', S)] }); g.niko.a = 1;
-    const r = G.playCards(g, 'a', ids(...hand)); assert(r.penalty && !r.over, hand.map(c => c.id).join());
+    const r = G.playCards(g, 'a', ids(...hand)); assert(!r.over && !r.roundOver, hand.map(c => c.id).join());
   }
 });
 

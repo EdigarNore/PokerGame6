@@ -38,3 +38,24 @@ music and the effects on and off (remembered between visits). Browsers only allo
 - Slow networks are tolerated: the server waits up to 30 seconds for a late reply before treating a connection as dropped.
 - Rooms live in the server's memory, so a server restart or redeploy ends all rooms (players are told when they come back).
 - `npm test` runs the rule tests and the network-drop tests.
+
+## Voice chat
+- Voice joins automatically when you create or join a room. Your microphone starts **muted the very first time**; tap the 🎤 button (it is
+  also in the lobby) to talk. After that the game remembers your choice, so a new room does not mute you again.
+- Everyone sees who is in voice chat and who is muted (a small badge on their avatar). If you talk while muted, the game reminds you.
+- The **i** button opens the **Voice check**: for each player it says whether you connect directly or through a relay, whether you can hear
+  them, whether your voice is reaching them, and whether you or they are muted. "Copy this report" copies it so you can send it to someone.
+- If a link drops or fails, the page retries by itself (up to 4 times) and tells you in plain words if it still cannot connect.
+- If the browser blocks audio, tap anywhere on the page to start it.
+
+### Fixing "it works sometimes" (turn on a relay / TURN server)
+Voice goes straight between players. On some networks (often mobile data, and some home or campus Wi-Fi) that direct link cannot be made, so
+voice works for some pairs of players and not others. A TURN relay fixes this by passing the voice through a server. On your host
+(for example Render: Environment tab) set ONE of these, then redeploy:
+
+1. `TURN_CREDENTIALS_URL` = the address your TURN provider gives you that returns the servers as JSON. Example with Metered:
+   `https://YOURAPP.metered.live/api/v1/turn/credentials?apiKey=YOUR_KEY` (the server fetches it, so the key never reaches the page).
+2. or `TURN_URL` (one or more `turn:` / `turns:` addresses, separated by commas) plus `TURN_USERNAME` and `TURN_CREDENTIAL`.
+
+Open `https://your-site/api/ice` to check: it should show `"relay": true`. In the Voice check, a link that uses the relay says "through the relay".
+To test the relay path on one device, run `localStorage.setItem("kadi.forceRelay", "1")` in the browser console and reload (remove it afterwards).

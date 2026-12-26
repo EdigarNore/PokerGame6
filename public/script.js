@@ -68,6 +68,25 @@ const gameScreen = document.getElementById("game-screen");
 // ===============================
 
 const voiceMicButton = document.getElementById("voice-mic-btn");
+const voiceMicButtons = Array.from(document.querySelectorAll(".voice-toggle-btn"));
+
+// Set the look of every microphone button at once (the lobby has one, the game screen has one).
+function setMicButtons(look) {
+    voiceMicButtons.forEach(function(button) {
+        if (look.active !== undefined) { button.classList.toggle("active", look.active); }
+        if (look.muted !== undefined) { button.classList.toggle("muted", look.muted); }
+        if (look.pressed !== undefined) { button.setAttribute("aria-pressed", String(look.pressed)); }
+        if (look.title) { button.title = look.title; button.setAttribute("aria-label", look.title); }
+    });
+}
+
+// Remember whether the player last had their microphone ON, so a new room does not silently mute them again.
+function loadMicPreference() {
+    try { return localStorage.getItem("kadi.micOn") === "1"; } catch (e) { return false; }
+}
+function saveMicPreference(on) {
+    try { localStorage.setItem("kadi.micOn", on ? "1" : "0"); } catch (e) { /* ignore */ }
+}
 
 // Voice connection state
 let localVoiceStream = null;
@@ -106,12 +125,31 @@ const voiceConfiguration = {
 
 const pendingVoiceCandidates = new Map();
 
+// Per connection: who started it, how many times it was retried, and a timer for "taking too long".
+const voicePeerRoles = new Map();
+let voiceRelayAvailable = false;
+const voiceBlockedAudio = new Set();
+
 
 function updateVoiceStatus(message, connected) {
-    if (!voiceMicButton) return;
+    // while in voice chat the button always also says whether the microphone is on or muted
+    const suffix = voiceJoined ? (voiceMuted ? " (you are muted)" : " (microphone on)") : "";
+    setMicButtons({ title: message + suffix });
+}
 
-    voiceMicButton.title = message;
-    voiceMicButton.setAttribute("aria-label", message);
+// Apply the current mute choice everywhere: the microphone, the buttons, and everyone else's screen.
+function applyMicState(announce) {
+
+    if (localVoiceStream) {
+        localVoiceStream.getAudioTracks().forEach(function(track) { track.enabled = !voiceMuted; });
+    }
+
+    setMicButtons({ active: !voiceMuted, muted: voiceMuted, pressed: !voiceMuted });
+    setMicButtons({ title: voiceMuted ? "You are muted. Tap to talk" : "Microphone on. Tap to mute" });
+
+    if (voiceJoined) { socket.emit("voice:state", { muted: voiceMuted }); }
+
+    if (announce) { showToast(voiceMuted ? "Microphone muted" : "Microphone on. Your friends can hear you"); }
 }
 // UPDATE OPPONENT SPEAKING INDICATOR
 
@@ -259,14 +297,12 @@ peer.ontrack = function(event) {
 
     audio.play()
         .then(function() {
-
-            console.log("VOICE: Playback successful for:", peerId);
-
+            voiceBlockedAudio.delete(peerId);
         })
         .catch(function(error) {
-
-            console.error("VOICE: Playback failed:", peerId, error);
-
+            console.warn("VOICE: Playback blocked for:", peerId, error);
+            voiceBlockedAudio.add(peerId);
+            showToast("Tap anywhere on the screen to hear voice chat");
         });
 
     remoteTrack.onmute = function() {
@@ -296,45 +332,19 @@ peer.ontrack = function(event) {
 
     };
 
+    voicePeerRoles.set(peerId, { offerer: !!shouldOffer, restarts: 0, timer: null, warned: false });
+
+    // Warn (once) if the connection is still not working after a while
+    const role = voicePeerRoles.get(peerId);
+    role.timer = setTimeout(function() { warnVoiceConnection(peerId, peer); }, 15000);
+
     peer.onconnectionstatechange = function() {
-
-        if (peer.connectionState === "connected") {
-
-            updateVoiceStatus("Voice chat connected", true);
-
-        }
-
-        if (peer.connectionState === "failed") {
-
-            closeVoicePeer(peerId);
-
-        }
-
+        handleVoiceConnectionState(peerId, peer);
     };
 
     // Only the player who joined most recently initiates an offer
     if (shouldOffer) {
-
-        peer.createOffer()
-            .then(function(offer) {
-
-                return peer.setLocalDescription(offer);
-
-            })
-            .then(function() {
-
-                socket.emit("voice:offer", {
-                    targetId: peerId,
-                    description: peer.localDescription.toJSON()
-                });
-
-            })
-            .catch(function(error) {
-
-                console.error("Voice offer error:", error);
-
-            });
-
+        sendVoiceOffer(peerId, peer, false);
     }
 
     return peer;
@@ -342,9 +352,91 @@ peer.ontrack = function(event) {
 }
 
 
+// SEND A WEBRTC OFFER (also used to restart a connection that dropped)
+function sendVoiceOffer(peerId, peer, iceRestart) {
+
+    return peer.createOffer({ iceRestart: !!iceRestart })
+        .then(function(offer) {
+            return peer.setLocalDescription(offer);
+        })
+        .then(function() {
+            socket.emit("voice:offer", {
+                targetId: peerId,
+                description: peer.localDescription.toJSON()
+            });
+        })
+        .catch(function(error) {
+            console.error("Voice offer error:", error);
+        });
+}
+
+function voiceNameOf(peerId) {
+    return voicePeerUsernames.get(peerId) || "a player";
+}
+
+// A connection that stays broken: say so, in plain words
+function warnVoiceConnection(peerId, peer) {
+
+    const role = voicePeerRoles.get(peerId);
+
+    if (!role || voicePeers.get(peerId) !== peer || peer.connectionState === "connected" || role.warned) { return; }
+
+    role.warned = true;
+
+    showToast("Voice with " + voiceNameOf(peerId) + " is not connecting. One of your networks may be blocking voice chat");
+}
+
+// Connection state changes: heal short drops, retry failed links, never give up silently
+function handleVoiceConnectionState(peerId, peer) {
+
+    const role = voicePeerRoles.get(peerId);
+
+    if (!role || voicePeers.get(peerId) !== peer) { return; }
+
+    const state = peer.connectionState;
+
+    if (state === "connected") {
+        clearTimeout(role.timer);
+        role.restarts = 0;
+        role.warned = false;
+        updateVoiceStatus("Voice chat connected", true);
+        return;
+    }
+
+    if (state !== "disconnected" && state !== "failed") { return; }
+
+    clearTimeout(role.timer);
+
+    // A short drop often heals by itself; a failure is retried straight away.
+    // The player who started the connection is the one who restarts it.
+    role.timer = setTimeout(function() {
+
+        if (voicePeers.get(peerId) !== peer || peer.connectionState === "connected") { return; }
+
+        if (role.offerer && role.restarts < 4) {
+            role.restarts++;
+            sendVoiceOffer(peerId, peer, true);
+            role.timer = setTimeout(function() { warnVoiceConnection(peerId, peer); }, 15000);
+        } else {
+            warnVoiceConnection(peerId, peer);
+        }
+
+    }, state === "failed" ? 300 : 4000);
+}
+
 // CLOSE ONE PLAYER CONNECTION
 
 function closeVoicePeer(peerId) {
+
+    const role = voicePeerRoles.get(peerId);
+
+    if (role) {
+        clearTimeout(role.timer);
+        voicePeerRoles.delete(peerId);
+    }
+
+    voiceBlockedAudio.delete(peerId);
+
 
     const peer = voicePeers.get(peerId);
 
@@ -534,6 +626,27 @@ socket.on("voice:peer-left", function(data) {
 
 // JOIN VOICE CHAT
 
+async function loadVoiceConfiguration() {
+
+    try {
+        const response = await fetch("/api/ice", { cache: "no-store" });
+        const config = await response.json();
+        if (Array.isArray(config.iceServers) && config.iceServers.length) {
+            voiceConfiguration.iceServers = config.iceServers;
+        }
+        voiceRelayAvailable = !!config.relay;
+    } catch (error) {
+        console.warn("Could not load voice settings, using the default:", error);
+    }
+
+    // For testing: localStorage.setItem("kadi.forceRelay", "1") makes every voice link go through the relay
+    let forceRelay = false;
+    try { forceRelay = localStorage.getItem("kadi.forceRelay") === "1"; } catch (e) { /* ignore */ }
+
+    voiceConfiguration.iceTransportPolicy = forceRelay ? "relay" : "all";
+    voiceConfiguration.iceCandidatePoolSize = 2;
+}
+
 async function joinVoiceChat(options) {
     options = options || {};
 
@@ -576,13 +689,16 @@ async function joinVoiceChat(options) {
                 video: false
             });
 
-            // Start with microphone OFF
-            localVoiceStream.getAudioTracks().forEach(function(track) {
-                track.enabled = false;
-            });
+            // Start the way the player last left it (muted the very first time)
+            voiceMuted = !loadMicPreference();
 
-            voiceMuted = true;
+            localVoiceStream.getAudioTracks().forEach(function(track) {
+                track.enabled = !voiceMuted;
+            });
         }
+
+        // Connection settings from the server (it may include a TURN relay for networks that block direct voice)
+        await loadVoiceConfiguration();
 
         // Join the room's voice channel
         socket.emit("voice:join", function(response) {
@@ -609,11 +725,12 @@ async function joinVoiceChat(options) {
                KadiAudio.setVoiceMode(true);
             }
             
-            if (!reuse) { voiceMuted = true; }
-            voiceMicButton.classList.toggle("active", !voiceMuted);
-            voiceMicButton.setAttribute("aria-pressed", String(!voiceMuted));
-            voiceMicButton.title = voiceMuted ? "Unmute microphone" : "Mute microphone";
-            voiceMicButton.setAttribute("aria-label", voiceMuted ? "Unmute microphone" : "Mute microphone");
+            applyMicState(false);
+            startMutedNudge();
+
+            if (voiceMuted && !reuse) {
+                showToast("Your microphone is off. Tap the mic button to talk");
+            }
 
             updateVoiceStatus("Connecting to room...", false);
 
@@ -688,10 +805,8 @@ function leaveVoiceChat() {
 
     }
 
-    voiceMicButton.classList.remove("active");
-    voiceMicButton.setAttribute("aria-pressed", "false");
-    voiceMicButton.title = "Join voice chat";
-    voiceMicButton.setAttribute("aria-label", "Join voice chat");
+    stopMutedNudge();
+    setMicButtons({ active: false, muted: false, pressed: false, title: "Join voice chat" });
 
 updateVoiceStatus("Voice chat disconnected", false);
 
@@ -703,7 +818,7 @@ updateVoiceStatus("Voice chat disconnected", false);
 
 // BUTTON EVENTS
 
-voiceMicButton.addEventListener("click", function() {
+function onMicButtonClick() {
 
     // First click joins voice chat
     if (!voiceJoined) {
@@ -711,37 +826,14 @@ voiceMicButton.addEventListener("click", function() {
         return;
     }
 
-    // Subsequent clicks mute or unmute
+    // Later clicks mute or unmute, and the choice is remembered for the next room
     voiceMuted = !voiceMuted;
+    saveMicPreference(!voiceMuted);
+    applyMicState(true);
+}
 
-    localVoiceStream.getAudioTracks().forEach(function(track) {
-        track.enabled = !voiceMuted;
-    });
+voiceMicButtons.forEach(function(button) { button.addEventListener("click", onMicButtonClick); });
 
-    voiceMicButton.classList.toggle("active", !voiceMuted);
-
-    voiceMicButton.setAttribute(
-        "aria-pressed",
-        String(!voiceMuted)
-    );
-
-    voiceMicButton.title = voiceMuted
-        ? "Unmute microphone"
-        : "Mute microphone";
-
-    voiceMicButton.setAttribute(
-        "aria-label",
-        voiceMuted ? "Unmute microphone" : "Mute microphone"
-    );
-
-    updateVoiceStatus(
-        voiceMuted
-            ? "Microphone muted — you can still hear others"
-            : "Microphone on",
-        true
-    );
-
-});
 
 
 
@@ -891,7 +983,7 @@ function updateLobby() {
             avatar.textContent =
                 player.username.charAt(0).toUpperCase();
 
-            name.textContent = player.username + (isOffline(player.username) ? " (reconnecting...)" : "");
+            name.textContent = player.username + (player.inVoice ? (player.voiceMuted ? " \uD83D\uDD07" : " \uD83C\uDFA4") : "") + (isOffline(player.username) ? " (reconnecting...)" : "");
 
         } else {
 
@@ -1173,6 +1265,9 @@ function renderOpponents(players, currentPlayer) {
 
         opponent.classList.toggle("active-turn", player.username === currentPlayer);
         opponent.classList.toggle("offline", isOffline(player.username));
+        const roster = activeRoom && activeRoom.players.find(function(p) { return p.username === player.username; });
+        opponent.classList.toggle("in-voice", !!(roster && roster.inVoice));
+        opponent.classList.toggle("voice-muted", !!(roster && roster.inVoice && roster.voiceMuted));
 
         const isSpeaking = voiceSpeakingPeers.get(player.id) === true;
 
@@ -2429,3 +2524,269 @@ if (loadSession()) {
     offlineSince = Date.now();
     showReconnecting("Reconnecting to your game...");
 }
+
+
+// ===============================
+// "YOU ARE MUTED" NUDGE
+// ===============================
+// If the microphone picks up talking while you are muted (and friends are in voice), say so.
+// A separate copy of the microphone is listened to, because a muted microphone only gives silence.
+
+let nudgeStream = null;
+let nudgeContext = null;
+let nudgeTimer = null;
+let nudgeLoudTimes = [];
+let nudgeLastShown = 0;
+let nudgeAnalyser = null;
+let nudgeData = null;
+
+function startMutedNudge() {
+
+    stopMutedNudge();
+
+    if (!localVoiceStream) { return; }
+
+    try {
+        const Ctor = window.AudioContext || window.webkitAudioContext;
+        nudgeContext = new Ctor();
+        nudgeStream = localVoiceStream.clone();
+        // the copy must stay switched on, even when the real microphone is muted (a clone inherits the muted state)
+        nudgeStream.getAudioTracks().forEach(function(track) { track.enabled = true; });
+        const analyser = nudgeContext.createAnalyser();
+        nudgeAnalyser = analyser;
+        analyser.fftSize = 512;
+        nudgeContext.createMediaStreamSource(nudgeStream).connect(analyser);
+        const data = new Uint8Array(analyser.fftSize);
+        nudgeData = data;
+
+        nudgeTimer = setInterval(function() {
+
+            if (!voiceJoined || !voiceMuted || voicePeers.size === 0) { nudgeLoudTimes = []; return; }
+
+            analyser.getByteTimeDomainData(data);
+            let sum = 0;
+            for (let i = 0; i < data.length; i++) { const v = (data[i] - 128) / 128; sum += v * v; }
+            const now = Date.now();
+
+            if (Math.sqrt(sum / data.length) > 0.04) { nudgeLoudTimes.push(now); }
+
+            // talking = several loud moments within the last few seconds (speech has pauses, so no steady loudness is needed)
+            nudgeLoudTimes = nudgeLoudTimes.filter(function(t) { return now - t < 4000; });
+
+            if (nudgeLoudTimes.length >= 4 && now - nudgeLastShown > 25000) {
+                nudgeLastShown = now;
+                nudgeLoudTimes = [];
+                showToast("You are muted. Your friends cannot hear you. Tap the mic button");
+                voiceMicButtons.forEach(function(button) {
+                    button.classList.add("nudge");
+                    setTimeout(function() { button.classList.remove("nudge"); }, 4000);
+                });
+            }
+        }, 150);
+    } catch (error) {
+        console.warn("Could not start the muted-microphone reminder:", error);
+    }
+}
+
+function stopMutedNudge() {
+    clearInterval(nudgeTimer);
+    nudgeTimer = null;
+        nudgeLoudTimes = [];
+    nudgeAnalyser = null;
+    if (nudgeStream) { nudgeStream.getTracks().forEach(function(track) { track.stop(); }); nudgeStream = null; }
+    if (nudgeContext) { try { nudgeContext.close(); } catch (e) { /* ignore */ } nudgeContext = null; }
+}
+
+
+// ===============================
+// BLOCKED AUDIO: ONE TAP STARTS IT
+// ===============================
+document.addEventListener("pointerdown", function() {
+    if (voiceBlockedAudio.size === 0) { return; }
+    voiceAudioElements.forEach(function(audio, peerId) {
+        if (voiceBlockedAudio.has(peerId)) {
+            audio.play().then(function() { voiceBlockedAudio.delete(peerId); }).catch(function() { /* still blocked */ });
+        }
+    });
+});
+
+// ===============================
+// VOICE CHECK: WHY CAN'T WE HEAR EACH OTHER?
+// ===============================
+
+// How loud is my microphone right now (0 to 1)? Works while muted too.
+function currentMicLevel() {
+    if (!nudgeAnalyser || !nudgeData) { return null; }
+    nudgeAnalyser.getByteTimeDomainData(nudgeData);
+    let sum = 0;
+    for (let i = 0; i < nudgeData.length; i++) { const v = (nudgeData[i] - 128) / 128; sum += v * v; }
+    return Math.min(1, Math.sqrt(sum / nudgeData.length) * 4);
+}
+
+// Read what one connection is really doing
+async function readVoicePeer(peerId, peer, previous) {
+
+    const reports = {};
+    (await peer.getStats()).forEach(function(r) { reports[r.id] = r; });
+
+    let inbound = null, outbound = null, remoteInbound = null, pair = null, transport = null;
+
+    Object.keys(reports).forEach(function(id) {
+        const r = reports[id];
+        if (r.type === "inbound-rtp" && r.kind === "audio") { inbound = r; }
+        if (r.type === "outbound-rtp" && r.kind === "audio") { outbound = r; }
+        if (r.type === "remote-inbound-rtp" && r.kind === "audio") { remoteInbound = r; }
+        if (r.type === "transport") { transport = r; }
+    });
+
+    if (transport && transport.selectedCandidatePairId) { pair = reports[transport.selectedCandidatePairId]; }
+    if (!pair) {
+        Object.keys(reports).forEach(function(id) {
+            const r = reports[id];
+            if (r.type === "candidate-pair" && r.state === "succeeded" && (r.nominated || r.selected)) { pair = r; }
+        });
+    }
+
+    let route = "";
+    if (pair) {
+        const local = reports[pair.localCandidateId];
+        const remote = reports[pair.remoteCandidateId];
+        const types = [local && local.candidateType, remote && remote.candidateType];
+        route = types.indexOf("relay") !== -1 ? "through the relay" : "direct";
+    }
+
+    const energy = inbound ? (inbound.totalAudioEnergy || 0) : 0;
+    const sent = outbound ? (outbound.bytesSent || 0) : 0;
+
+    return {
+        state: peer.connectionState,
+        route: route,
+        hearsNow: previous ? energy - previous.energy > 0.0003 : false,
+        sendingNow: previous ? sent - previous.sent > 200 : false,
+        energy: energy,
+        sent: sent,
+        receivedByThem: !!remoteInbound,
+        roundTrip: remoteInbound && remoteInbound.roundTripTime ? Math.round(remoteInbound.roundTripTime * 1000) : null
+    };
+}
+
+function openVoiceInfo() {
+
+    const previous = new Map();
+    let timer = null;
+    let lastReport = "";
+
+    showActionModal(function(box) {
+
+        addHeading(box, "Voice check", "This shows why you might not hear someone (or why they might not hear you).");
+
+        const summary = document.createElement("p");
+        summary.className = "voice-check-summary";
+        box.appendChild(summary);
+
+        const meter = document.createElement("div");
+        meter.className = "voice-meter";
+        const meterFill = document.createElement("div");
+        meterFill.className = "voice-meter-fill";
+        meter.appendChild(meterFill);
+        box.appendChild(meter);
+
+        const list = document.createElement("div");
+        list.className = "voice-check-list";
+        box.appendChild(list);
+
+        addChoice(box, "Copy this report", function() {
+            try { navigator.clipboard.writeText(lastReport); showToast("Report copied"); } catch (e) { showToast("Could not copy"); }
+        }, "secondary");
+
+        addChoice(box, "Close", function() {
+            clearInterval(timer);
+            hideActionModal();
+        });
+
+        async function refresh() {
+
+            if (!actionModal.classList.contains("active")) { clearInterval(timer); return; }
+
+            const lines = [];
+
+            if (!voiceJoined) {
+                summary.textContent = "You are not in voice chat. Tap the microphone button to join.";
+                list.innerHTML = "";
+                meterFill.style.width = "0%";
+                lastReport = "Not in voice chat";
+                return;
+            }
+
+            const level = currentMicLevel();
+            meterFill.style.width = Math.round((level || 0) * 100) + "%";
+
+            const micLine = voiceMuted
+                ? "Your microphone is MUTED, so nobody can hear you. Tap the microphone button to unmute."
+                : (level !== null && level < 0.02
+                    ? "Your microphone is on, but I hear nothing from it. Speak, or check your device's microphone."
+                    : "Your microphone is on.");
+            summary.textContent = micLine + (voiceRelayAvailable ? "" : " (No relay server is set up, so some networks cannot connect.)");
+            lines.push(micLine);
+
+            const rows = [];
+
+            for (const [peerId, peer] of voicePeers) {
+
+                const info = await readVoicePeer(peerId, peer, previous.get(peerId));
+                previous.set(peerId, info);
+
+                const name = voiceNameOf(peerId);
+                const roster = activeRoom && activeRoom.players.find(function(p) { return p.username === name; });
+                const theyMuted = !!(roster && roster.voiceMuted);
+
+                let verdict;
+                let good = false;
+
+                if (info.state !== "connected") {
+                    verdict = info.state === "connecting" || info.state === "new"
+                        ? "Connecting..."
+                        : "Not connected. A network between you is blocking voice chat. Trying again.";
+                } else {
+                    const hear = info.hearsNow ? "You can hear them." : (theyMuted ? "They are muted, so you hear nothing." : "Connected. You have not heard them speak yet.");
+                    const heard = voiceMuted ? "They cannot hear you (you are muted)."
+                        : info.sendingNow ? "Your voice is reaching them." : "Your voice is not being sent yet.";
+                    verdict = hear + " " + heard;
+                    good = true;
+                }
+
+                rows.push({ name: name, verdict: verdict, route: info.route, good: good, ping: info.roundTrip });
+                lines.push(name + ": " + info.state + (info.route ? " (" + info.route + ")" : "") + " - " + verdict);
+            }
+
+            list.innerHTML = "";
+
+            if (rows.length === 0) {
+                const empty = document.createElement("p");
+                empty.textContent = "Nobody else is in voice chat yet.";
+                list.appendChild(empty);
+            }
+
+            rows.forEach(function(row) {
+                const item = document.createElement("div");
+                item.className = "voice-check-row " + (row.good ? "good" : "bad");
+                const title = document.createElement("strong");
+                title.textContent = row.name + (row.route ? "  (" + row.route + (row.ping ? ", " + row.ping + " ms" : "") + ")" : "");
+                const text = document.createElement("span");
+                text.textContent = row.verdict;
+                item.appendChild(title);
+                item.appendChild(text);
+                list.appendChild(item);
+            });
+
+            lastReport = lines.join("\n");
+        }
+
+        refresh();
+        timer = setInterval(refresh, 1000);
+    });
+}
+
+document.querySelectorAll(".voice-info-btn").forEach(function(button) {
+    button.addEventListener("click", openVoiceInfo);
+});
