@@ -48,6 +48,16 @@ music and the effects on and off (remembered between visits). Browsers only allo
 - If a link drops or fails, the page retries by itself (up to 4 times) and tells you in plain words if it still cannot connect.
 - If the browser blocks audio, tap anywhere on the page to start it.
 
+### Voice self-repair (why voice no longer stays broken)
+- Every few seconds the page asks the server who is really in voice chat. A connection to someone who is no longer there is removed,
+  a missing one is created, and one that has been stuck for 20 seconds is rebuilt from scratch. Two players offering at the same
+  moment are sorted out automatically. The player who joined voice later always starts the connection.
+- Players are known to each other by a separate public voice id. The secret seat token (used to come back after a drop) is never sent
+  to other players.
+- The **Voice check** now also shows, per connection: the connection state, how many network paths were found (direct / STUN / relay),
+  whether the relay could be reached, and the last problem. "Copy this report" includes all of it. `/api/ice` also shows
+  `relayError` when the server could not load the relay settings.
+
 ### Fixing "it works sometimes" (turn on a relay / TURN server)
 Voice goes straight between players. On some networks (often mobile data, and some home or campus Wi-Fi) that direct link cannot be made, so
 voice works for some pairs of players and not others. A TURN relay fixes this by passing the voice through a server. On your host

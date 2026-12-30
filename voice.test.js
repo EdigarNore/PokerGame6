@@ -49,7 +49,7 @@ let n = 0; const ok = (m) => { n++; console.log('ok -', m); };
   const A = await mk('Amina'); const B = await mk('Baraka', A.code); const C = await mk('Chebet', A.code);
 
   const ja = await emit(A, 'voice:join'); assert(ja.success && ja.peers.length === 0);
-  const jb = await emit(B, 'voice:join'); assert(jb.peers.length === 1 && jb.peers[0].id === A.pid);
+  const jb = await emit(B, 'voice:join'); assert(jb.peers.length === 1 && jb.peers[0].id === ja.self);
   await wait(150);
   const roster = last(C, 'room:update').players;
   assert(roster.find((p) => p.username === 'Amina').inVoice && roster.find((p) => p.username === 'Baraka').inVoice && !roster.find((p) => p.username === 'Chebet').inVoice);
@@ -58,17 +58,40 @@ let n = 0; const ok = (m) => { n++; console.log('ok -', m); };
   await emit(B, 'voice:state', { muted: true }); await wait(150);
   assert.strictEqual(last(A, 'room:update').players.find((p) => p.username === 'Baraka').voiceMuted, true);
   const jc = await emit(C, 'voice:join');
-  assert(jc.peers.length === 2 && jc.peers.find((p) => p.id === B.pid).muted === true && jc.peers.find((p) => p.id === A.pid).muted === false);
+  assert(jc.peers.length === 2 && jc.peers.find((p) => p.id === jb.self).muted === true && jc.peers.find((p) => p.id === ja.self).muted === false);
   ok('mute state is shared with everyone and given to players who join later');
 
   // ---- joining twice must not poison the mesh ----
   const peersBefore = (A.log['voice:peer-joined'] || []).length;
   const again = await emit(C, 'voice:join');
-  assert(again.success && again.peers.length === 2 && !again.peers.some((p) => p.id === C.pid), 'never lists yourself as a peer');
+  assert(again.success && again.peers.length === 2 && !again.peers.some((p) => p.id === jc.self), 'never lists yourself as a peer');
   await wait(150);
-  assert((A.log['voice:peer-left'] || []).some((p) => p.id === C.pid), 'others are told to drop the old connection first');
+  assert((A.log['voice:peer-left'] || []).some((p) => p.id === jc.self), 'others are told to drop the old connection first');
   assert((A.log['voice:peer-joined'] || []).length === peersBefore + 1, 'then told about the fresh join exactly once');
   ok('joining voice a second time starts clean (no connection to yourself, old connections dropped)');
+
+  // ---- security: the secret seat token must never be visible to other players ----
+  for (const s of [A, B, C]) {
+    const seen = JSON.stringify(s.log);
+    for (const other of [A, B, C]) if (other !== s) assert(!seen.includes(other.pid), 'a player saw another player\'s secret seat token');
+  }
+  assert(ja.self !== A.pid && jb.self !== B.pid);
+  ok('players never see each other\'s secret seat tokens (voice uses separate public ids)');
+
+  // an address that is a secret token, not a public id, goes nowhere
+  let leaked = null; B.on('voice:offer', (d) => { leaked = d; });
+  await emit(A, 'voice:offer', { targetId: B.pid, description: { type: 'offer', sdp: 'x' } }); await wait(150);
+  assert.strictEqual(leaked, null);
+  ok('voice messages can only be addressed to public ids');
+
+  // ---- who is really in voice, and in what order they joined ----
+  const live = await emit(A, 'voice:peers');
+  assert(live.success && live.self === ja.self && live.peers.length === 2 && !live.peers.some((p) => p.id === ja.self));
+  const seqs = Object.fromEntries(live.peers.map((p) => [p.username, p.seq]));
+  assert(live.seq < seqs.Baraka && seqs.Baraka < seqs.Chebet, 'later joiners get larger numbers: ' + JSON.stringify([live.seq, seqs]));
+  const notIn = track(await open()); await emit(notIn, 'room:join', { code: A.code, username: 'Observer' }).catch(() => {});
+  ok('"who is really in voice" lists everyone else, with join order numbers (the later joiner starts the connection)');
+  notIn.close();
 
   // ---- leaving clears the mute flag ----
   await emit(B, 'voice:leave'); await wait(150);

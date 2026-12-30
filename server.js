@@ -34,6 +34,7 @@ const STUN_SERVERS = [
   { urls: 'stun:stun1.l.google.com:19302' },
 ];
 let turnCache = { at: 0, servers: [] };
+let turnError = '';
 
 async function loadTurnServers() {
   const servers = [];
@@ -52,10 +53,12 @@ async function loadTurnServers() {
         const response = await fetch(process.env.TURN_CREDENTIALS_URL, { signal: AbortSignal.timeout(5000) });
         const list = await response.json();
         const fetched = (Array.isArray(list) ? list : list.iceServers || []).filter((s) => s && s.urls);
-        turnCache = { at: Date.now(), servers: fetched };
+                turnCache = { at: Date.now(), servers: fetched };
+        turnError = fetched.length ? '' : 'the relay service answered, but returned no servers';
         servers.push(...fetched);
       } catch (error) {
-        console.error('Could not load TURN credentials:', error.message);
+                console.error('Could not load TURN credentials:', error.message);
+        turnError = 'could not load the relay settings (' + error.message + ')';
         servers.push(...turnCache.servers);
       }
     }
@@ -66,7 +69,7 @@ async function loadTurnServers() {
 app.get('/api/ice', async (req, res) => {
   const turn = await loadTurnServers();
   res.set('Cache-Control', 'no-store');
-  res.json({ iceServers: [...STUN_SERVERS, ...turn], relay: turn.length > 0 });
+  res.json({ iceServers: [...STUN_SERVERS, ...turn], relay: turn.length > 0, relayError: turn.length ? '' : (process.env.TURN_URL || process.env.TURN_CREDENTIALS_URL ? turnError : '') });
 });
 const pidOf = (socket) => socket.data.playerId;
 
@@ -77,7 +80,8 @@ Game.setLogger((line) => console.log(`[${new Date().toLocaleTimeString()}] ${lin
 app.use(express.static(path.join(__dirname, 'public')));
 
 function newPlayer(username, socket) {
-  return { username, socketId: socket.id, connected: true, disconnectedAt: null, timer: null };
+  // publicId is what other players see in voice chat; the seat token (the player id) is never shown to anyone else
+  return { username, publicId: crypto.randomBytes(8).toString('hex'), socketId: socket.id, connected: true, disconnectedAt: null, timer: null };
 }
 
 function generateRoomCode() {
@@ -179,7 +183,8 @@ function removePlayer(room, pid, why) {
   room.startingCardVotes.delete(pid);
   room.rematchVotes.delete(pid);
   room.voiceMuted?.delete(pid);
-  if (room.voicePlayers?.delete(pid)) io.to(room.code).emit('voice:peer-left', { id: pid });
+    room.voiceSeq?.delete(pid);
+  if (room.voicePlayers?.delete(pid)) io.to(room.code).emit('voice:peer-left', { id: player.publicId });
   room.players.delete(pid);
   if (room.players.size === 0) { rooms.delete(room.code); return; }
   if (room.game && room.game.status === 'over') {
@@ -222,8 +227,9 @@ function markDisconnected(socket) {
   if (player.timer.unref) player.timer.unref();
   // their voice connection is dead too; they rejoin voice when they are back
   if (room.voicePlayers?.delete(pid)) {
-    room.voiceMuted?.delete(pid);
-    io.to(room.code).emit('voice:peer-left', { id: pid });
+        room.voiceMuted?.delete(pid);
+    room.voiceSeq?.delete(pid);
+    io.to(room.code).emit('voice:peer-left', { id: player.publicId });
   }
   if (room.game) broadcast(room, { activity: `${player.username} lost connection. Waiting up to ${Math.round(GRACE_MS / 1000)} seconds for them to come back` });
   updateRoom(room);
@@ -245,7 +251,9 @@ io.on('connection', (socket) => {
     startingCardVotes: new Map(),
     rematchVotes: new Set(),
         voicePlayers: new Set(),
-    voiceMuted: new Set(),
+        voiceMuted: new Set(),
+    voiceSeq: new Map(),
+    voiceCounter: 0,
     game: null
     };
     const playerId = crypto.randomUUID();
@@ -364,154 +372,147 @@ io.on('connection', (socket) => {
   // ROOM VOICE CHAT SIGNALING
   // ===============================
 
+  // ---------------------------------------------------------------------------------------------
+  // Voice chat signalling. Players are known to each other by a PUBLIC voice id (never the secret seat token).
+  // Every voice join gets an increasing number (seq): the player who joined later always starts the connection.
+  // ---------------------------------------------------------------------------------------------
+  const publicIdOf = (room, pid) => (room.players.get(pid) || {}).publicId;
+  const pidByPublicId = (room, publicId) => {
+    for (const [pid, p] of room.players) if (p.publicId === publicId) return pid;
+    return null;
+  };
+  const voiceRoom = () => {
+    const room = rooms.get(socket.data.roomCode);
+    return room && room.players.has(pidOf(socket)) ? room : null;
+  };
+  // everyone currently in voice except one player, as the pages need to see them
+  function voiceRoster(room, exceptPid) {
+    return [...room.voicePlayers]
+      .filter((id) => id !== exceptPid && room.players.has(id))
+      .map((id) => ({
+        id: publicIdOf(room, id),
+        username: room.players.get(id).username,
+        muted: !!(room.voiceMuted && room.voiceMuted.has(id)),
+        seq: (room.voiceSeq && room.voiceSeq.get(id)) || 0,
+      }));
+  }
+
   // A player joins voice chat
   socket.on('voice:join', (callback) => {
 
-    const reply = typeof callback === 'function'
-      ? callback
-      : () => {};
+    const reply = typeof callback === 'function' ? callback : () => {};
+    const room = voiceRoom();
 
-    const room = rooms.get(socket.data.roomCode);
+    if (!room) return reply({ success: false, message: 'You must be in a room to join voice chat' });
 
-    if (!room || !room.players.has(pidOf(socket))) {
-      return reply({
-        success: false,
-        message: 'You must be inside a room first.'
-      });
-    }
+    const me = pidOf(socket);
+    const myPublicId = publicIdOf(room, me);
 
-    if (!room.voicePlayers) {
-      room.voicePlayers = new Set();
-    }
-
-        const me = pidOf(socket);
+    if (!room.voicePlayers) room.voicePlayers = new Set();
+    if (!room.voiceMuted) room.voiceMuted = new Set();
+    if (!room.voiceSeq) room.voiceSeq = new Map();
 
     // Already marked as in voice (a second tap, or an old session): start clean so nobody keeps a dead connection
     if (room.voicePlayers.has(me)) {
       room.voicePlayers.delete(me);
-      if (room.voiceMuted) room.voiceMuted.delete(me);
-      socket.to(room.code).emit('voice:peer-left', { id: me });
+      room.voiceMuted.delete(me);
+      socket.to(room.code).emit('voice:peer-left', { id: myPublicId });
     }
 
-    // Get existing voice participants before adding this player
-    const existingPeers = [...room.voicePlayers]
-      .filter(id => id !== me && room.players.has(id))
-      .map(id => ({
-        id,
-        username: room.players.get(id).username,
-        muted: !!(room.voiceMuted && room.voiceMuted.has(id))
-      }));
+    const existingPeers = voiceRoster(room, me);
 
-    room.voicePlayers.add(pidOf(socket));
+    room.voicePlayers.add(me);
+    const seq = ++room.voiceCounter;
+    room.voiceSeq.set(me, seq);
 
-    // Notify existing voice participants
     socket.to(room.code).emit('voice:peer-joined', {
-      id: pidOf(socket),
-      username: room.players.get(pidOf(socket)).username
+      id: myPublicId,
+      username: room.players.get(me).username,
+      muted: false,
+      seq,
     });
 
-    reply({
-            success: true,
-      peers: existingPeers
-    });
+    reply({ success: true, self: myPublicId, seq, peers: existingPeers });
 
     // everyone can now see who is in voice chat (and who is muted)
     updateRoom(room);
-
   });
 
+  // The page asks "who is really in voice right now?" so it can repair a missed message or drop a ghost connection
+  socket.on('voice:peers', (callback) => {
+
+    const reply = typeof callback === 'function' ? callback : () => {};
+    const room = voiceRoom();
+    const me = pidOf(socket);
+
+    if (!room || !room.voicePlayers || !room.voicePlayers.has(me)) return reply({ success: false });
+
+    reply({ success: true, self: publicIdOf(room, me), seq: room.voiceSeq.get(me) || 0, peers: voiceRoster(room, me) });
+  });
 
   // A player leaves voice chat
   socket.on('voice:leave', () => {
 
-    const room = rooms.get(socket.data.roomCode);
+    const room = voiceRoom();
+    const me = pidOf(socket);
 
-    if (!room || !room.voicePlayers) return;
+    if (!room || !room.voicePlayers || !room.voicePlayers.has(me)) return;
 
-    if (!room.voicePlayers.has(pidOf(socket))) return;
+    room.voicePlayers.delete(me);
+    if (room.voiceMuted) room.voiceMuted.delete(me);
+    if (room.voiceSeq) room.voiceSeq.delete(me);
 
-        room.voicePlayers.delete(pidOf(socket));
-    if (room.voiceMuted) room.voiceMuted.delete(pidOf(socket));
-
-    socket.to(room.code).emit('voice:peer-left', {
-      id: pidOf(socket)
-    });
+    socket.to(room.code).emit('voice:peer-left', { id: publicIdOf(room, me) });
 
     updateRoom(room);
-
   });
 
   // A player mutes or unmutes their microphone: everyone gets to see it, so nobody wonders why they cannot hear them
   socket.on('voice:state', (data) => {
 
-    const room = rooms.get(socket.data.roomCode);
+    const room = voiceRoom();
+    const me = pidOf(socket);
 
-    if (!room || !room.voicePlayers || !room.voicePlayers.has(pidOf(socket))) return;
+    if (!room || !room.voicePlayers || !room.voicePlayers.has(me)) return;
 
     if (!room.voiceMuted) room.voiceMuted = new Set();
 
-    if (data && data.muted) room.voiceMuted.add(pidOf(socket));
-    else room.voiceMuted.delete(pidOf(socket));
+    if (data && data.muted) room.voiceMuted.add(me);
+    else room.voiceMuted.delete(me);
 
     updateRoom(room);
-
   });
-
 
   // Forward WebRTC offers, answers and connection candidates
   function relayVoiceEvent(eventName, data) {
 
-    const room = rooms.get(socket.data.roomCode);
+    const room = voiceRoom();
+    const me = pidOf(socket);
 
-    if (!room || !room.voicePlayers) return;
+    if (!room || !room.voicePlayers || !room.voicePlayers.has(me)) return;
 
-    if (!room.voicePlayers.has(pidOf(socket))) return;
+    if (typeof data?.targetId !== 'string') return;
 
-    const targetId = data?.targetId;
+    const targetPid = pidByPublicId(room, data.targetId);
 
-    if (typeof targetId !== 'string') return;
+    if (!targetPid || !room.voicePlayers.has(targetPid)) return;
 
-    if (!room.voicePlayers.has(targetId)) return;
+    const payload = { senderId: publicIdOf(room, me) };
 
-    if (!room.players.has(targetId)) return;
-
-    const payload = {
-      senderId: pidOf(socket)
-    };
-
-    if (eventName === 'voice:offer' ||
-        eventName === 'voice:answer') {
-
-      if (!data.description ||
-          typeof data.description !== 'object') return;
-
+    if (eventName === 'voice:offer' || eventName === 'voice:answer') {
+      if (!data.description || typeof data.description !== 'object') return;
       payload.description = data.description;
-
     } else if (eventName === 'voice:ice-candidate') {
-
-      if (!data.candidate ||
-          typeof data.candidate !== 'object') return;
-
+      if (!data.candidate || typeof data.candidate !== 'object') return;
       payload.candidate = data.candidate;
-
     }
 
-    toPlayer(targetId).emit(eventName, payload);
-
+    toPlayer(targetPid).emit(eventName, payload);
   }
 
-
-  socket.on('voice:offer', data => {
-    relayVoiceEvent('voice:offer', data);
-  });
-
-  socket.on('voice:answer', data => {
-    relayVoiceEvent('voice:answer', data);
-  });
-
-  socket.on('voice:ice-candidate', data => {
-    relayVoiceEvent('voice:ice-candidate', data);
-  });
+  socket.on('voice:offer', (data) => relayVoiceEvent('voice:offer', data));
+  socket.on('voice:answer', (data) => relayVoiceEvent('voice:answer', data));
+  socket.on('voice:ice-candidate', (data) => relayVoiceEvent('voice:ice-candidate', data));
 
 
   socket.on('room:leave', (callback) => {

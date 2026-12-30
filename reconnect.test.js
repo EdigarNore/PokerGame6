@@ -143,22 +143,23 @@ async function startGame(names, cards = 5) {
   // ---------- 5. voice: a drop ends voice for others; the player can rejoin voice ----------
   {
     const { socks, info } = await startGame(['Amina', 'Baraka']);
-    await emit(socks[0], 'voice:join'); const vj = await emit(socks[1], 'voice:join');
-    assert(vj.success && vj.peers.length === 1 && vj.peers[0].id === info[0].playerId, 'peers use the stable id');
+    const va = await emit(socks[0], 'voice:join'); const vb = await emit(socks[1], 'voice:join');
+    assert(vb.success && vb.peers.length === 1 && vb.peers[0].id === va.self, 'peers are known by their public voice id');
+    assert(va.self !== info[0].playerId && vb.self !== info[1].playerId, 'the secret seat token is never used as a voice id');
     socks[1].disconnect(); await wait(300);
-    assert((socks[0].log['voice:peer-left'] || []).some((p) => p.id === info[1].playerId), 'others drop the dead voice connection');
+    assert((socks[0].log['voice:peer-left'] || []).some((p) => p.id === vb.self), 'others drop the dead voice connection');
     const back = track(await open());
     await emit(back, 'room:rejoin', { code: info[1].code, playerId: info[1].playerId });
-    const vj2 = await emit(back, 'voice:join');
-    assert(vj2.success && vj2.peers.length === 1);
+    const vb2 = await emit(back, 'voice:join');
+    assert(vb2.success && vb2.peers.length === 1 && vb2.self === vb.self, 'same public id after reconnecting');
     await wait(150);
-    assert((socks[0].log['voice:peer-joined'] || []).some((p) => p.id === info[1].playerId), 'others see him join voice again with the same id');
-    // signalling reaches the player through the stable id, whatever connection they use now
+    assert((socks[0].log['voice:peer-joined'] || []).some((p) => p.id === vb.self), 'others see him join voice again');
+    // signalling reaches the player through the public id, whatever connection they use now
     let got = null; back.on('voice:offer', (d) => { got = d; });
-    await emit(socks[0], 'voice:offer', { targetId: info[1].playerId, description: { type: 'offer', sdp: 'x' } });
+    await emit(socks[0], 'voice:offer', { targetId: vb.self, description: { type: 'offer', sdp: 'x' } });
     await wait(150);
-    assert(got && got.senderId === info[0].playerId);
-    ok('voice: dropped players leave voice, rejoin with the same id, and signalling follows the new connection');
+    assert(got && got.senderId === va.self);
+    ok('voice: dropped players leave voice, rejoin with the same public id, and signalling follows the new connection');
     [...socks, back].forEach((s) => s.close());
   }
 

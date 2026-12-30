@@ -129,6 +129,13 @@ const pendingVoiceCandidates = new Map();
 const voicePeerRoles = new Map();
 let voiceRelayAvailable = false;
 const voiceBlockedAudio = new Set();
+const voicePeerSeq = new Map();      // peer id -> the number it got when it joined voice (the later joiner starts the connection)
+const voicePeerDiag = new Map();     // peer id -> what this connection has found out (for the Voice check)
+let myVoiceId = null;
+let myVoiceSeq = 0;
+let voiceRelayError = "";
+let voiceReconcileTimer = null;
+let voiceReconcileFirst = null;
 
 
 function updateVoiceStatus(message, connected) {
@@ -248,6 +255,7 @@ function createVoicePeer(peerId, username, shouldOffer) {
     });
 
     voicePeers.set(peerId, peer);
+    collectVoiceDiagnostics(peerId, peer);
 
     // Send our microphone audio
     if (localVoiceStream) {
@@ -352,8 +360,52 @@ peer.ontrack = function(event) {
 }
 
 
+// WHAT EACH CONNECTION HAS FOUND OUT (shown in the Voice check)
+function collectVoiceDiagnostics(peerId, peer) {
+
+    const diag = {
+        candidates: { host: 0, srflx: 0, prflx: 0, relay: 0 },
+        errors: [],
+        problems: [],
+        gatheringDone: false,
+        createdAt: Date.now()
+    };
+
+    voicePeerDiag.set(peerId, diag);
+
+    peer.addEventListener("icecandidate", function(event) {
+
+        if (!event.candidate) {
+            diag.gatheringDone = true;
+            return;
+        }
+
+        const match = / typ (host|srflx|prflx|relay)/.exec(event.candidate.candidate || "");
+
+        if (match) { diag.candidates[match[1]]++; }
+    });
+
+    peer.addEventListener("icecandidateerror", function(event) {
+
+        let host = "";
+        try { host = new URL(String(event.url || "").replace(/^(stun|turns?):/, "https://")).hostname; } catch (e) { /* ignore */ }
+
+        diag.errors.push({ code: event.errorCode, text: event.errorText || "", host: host });
+        if (diag.errors.length > 12) { diag.errors.shift(); }
+    });
+}
+
+function noteVoiceProblem(peerId, text) {
+    const diag = voicePeerDiag.get(peerId);
+    console.warn("VOICE problem with", peerId, "-", text);
+    if (diag) { diag.problems.push(text); if (diag.problems.length > 6) { diag.problems.shift(); } }
+}
+
 // SEND A WEBRTC OFFER (also used to restart a connection that dropped)
 function sendVoiceOffer(peerId, peer, iceRestart) {
+
+    const role = voicePeerRoles.get(peerId);
+    if (role) { role.makingOffer = true; }
 
     return peer.createOffer({ iceRestart: !!iceRestart })
         .then(function(offer) {
@@ -365,8 +417,12 @@ function sendVoiceOffer(peerId, peer, iceRestart) {
                 description: peer.localDescription.toJSON()
             });
         })
-        .catch(function(error) {
-            console.error("Voice offer error:", error);
+                .catch(function(error) {
+            noteVoiceProblem(peerId, "could not send an offer: " + error.message);
+        })
+        .then(function() {
+            const current = voicePeerRoles.get(peerId);
+            if (current) { current.makingOffer = false; }
         });
 }
 
@@ -497,20 +553,23 @@ function closeAllVoicePeers() {
 
 socket.on("voice:offer", async function(data) {
 
-    if (!voiceJoined || !data.senderId) return;
+    if (!voiceJoined || !data || !data.senderId) return;
 
-    const peer = createVoicePeer(
-        data.senderId,
-        "",
-        false
-    );
+    const peer = createVoicePeer(data.senderId, "", false);
+    const role = voicePeerRoles.get(data.senderId) || {};
+
+    // Two players sent an offer at the same moment: the player with the larger id gives way, the other one waits.
+    const clash = peer.signalingState !== "stable" || role.makingOffer;
+    const polite = !!myVoiceId && myVoiceId > data.senderId;
+
+    if (clash && !polite) { return; }
 
     try {
 
+        if (clash) { await peer.setLocalDescription({ type: "rollback" }); }
+
         await peer.setRemoteDescription(data.description);
-
         const answer = await peer.createAnswer();
-
         await peer.setLocalDescription(answer);
 
         socket.emit("voice:answer", {
@@ -518,59 +577,46 @@ socket.on("voice:offer", async function(data) {
             description: peer.localDescription.toJSON()
         });
 
-        const candidates =
-            pendingVoiceCandidates.get(data.senderId) || [];
+        const candidates = pendingVoiceCandidates.get(data.senderId) || [];
 
         for (const candidate of candidates) {
-
             await peer.addIceCandidate(candidate);
-
         }
 
         pendingVoiceCandidates.delete(data.senderId);
 
     } catch (error) {
-
-        console.error("Voice offer handling error:", error);
-
+        noteVoiceProblem(data.senderId, "could not answer: " + error.message);
+        setTimeout(function() { hardResetVoicePeer(data.senderId); }, 800);
     }
-
 });
-
-
-// RECEIVE A WEBRTC ANSWER
 
 socket.on("voice:answer", async function(data) {
 
+    if (!data || !data.senderId) return;
+
     const peer = voicePeers.get(data.senderId);
 
-    if (!peer) return;
+    // an answer that nobody is waiting for (late, or from before a restart) is ignored
+    if (!peer || peer.signalingState !== "have-local-offer") return;
 
     try {
 
         await peer.setRemoteDescription(data.description);
 
-        const candidates =
-            pendingVoiceCandidates.get(data.senderId) || [];
+        const candidates = pendingVoiceCandidates.get(data.senderId) || [];
 
         for (const candidate of candidates) {
-
             await peer.addIceCandidate(candidate);
-
         }
 
         pendingVoiceCandidates.delete(data.senderId);
 
     } catch (error) {
-
-        console.error("Voice answer handling error:", error);
-
+        noteVoiceProblem(data.senderId, "could not use their answer: " + error.message);
+        setTimeout(function() { hardResetVoicePeer(data.senderId); }, 800);
     }
-
 });
-
-
-// RECEIVE NETWORK CANDIDATES
 
 socket.on("voice:ice-candidate", async function(data) {
 
@@ -597,7 +643,7 @@ socket.on("voice:ice-candidate", async function(data) {
 
     } catch (error) {
 
-        console.error("ICE candidate error:", error);
+        noteVoiceProblem(data.senderId, "a network candidate was rejected: " + error.message);
 
     }
 
@@ -635,6 +681,7 @@ async function loadVoiceConfiguration() {
             voiceConfiguration.iceServers = config.iceServers;
         }
         voiceRelayAvailable = !!config.relay;
+        voiceRelayError = config.relayError || "";
     } catch (error) {
         console.warn("Could not load voice settings, using the default:", error);
     }
@@ -721,12 +768,15 @@ async function joinVoiceChat(options) {
             }
 
             voiceJoined = true;
+            myVoiceId = response.self || null;
+            myVoiceSeq = response.seq || 0;
             if (window.KadiAudio) {
                KadiAudio.setVoiceMode(true);
             }
             
             applyMicState(false);
             startMutedNudge();
+            startVoiceReconcile();
 
             if (voiceMuted && !reuse) {
                 showToast("Your microphone is off. Tap the mic button to talk");
@@ -736,6 +786,7 @@ async function joinVoiceChat(options) {
 
             // Connect to players already in voice chat
             response.peers.forEach(function(player) {
+                voicePeerSeq.set(player.id, player.seq);
 
                 createVoicePeer(
                     player.id,
@@ -806,6 +857,9 @@ function leaveVoiceChat() {
     }
 
     stopMutedNudge();
+    stopVoiceReconcile();
+    myVoiceId = null;
+    voicePeerSeq.clear();
     setMicButtons({ active: false, muted: false, pressed: false, title: "Join voice chat" });
 
 updateVoiceStatus("Voice chat disconnected", false);
@@ -845,6 +899,7 @@ socket.on("voice:peer-joined", function(data) {
 
     // The new participant initiates the connection.
     // We wait for their WebRTC offer.
+    voicePeerSeq.set(data.id, data.seq);
     closeVoicePeer(data.id);
     createVoicePeer(data.id, data.username, false);
 
@@ -856,6 +911,7 @@ socket.on("disconnect", function() {
 
     voiceRejoinAfterReconnect = voiceJoined || voiceRejoinAfterReconnect;
 
+        stopVoiceReconcile();
     closeAllVoicePeers();
     voiceJoined = false;
 
@@ -2659,7 +2715,9 @@ async function readVoicePeer(peerId, peer, previous) {
     const sent = outbound ? (outbound.bytesSent || 0) : 0;
 
     return {
-        state: peer.connectionState,
+                state: peer.connectionState,
+        iceState: peer.iceConnectionState,
+        signaling: peer.signalingState,
         route: route,
         hearsNow: previous ? energy - previous.energy > 0.0003 : false,
         sendingNow: previous ? sent - previous.sent > 200 : false,
@@ -2668,6 +2726,48 @@ async function readVoicePeer(peerId, peer, previous) {
         receivedByThem: !!remoteInbound,
         roundTrip: remoteInbound && remoteInbound.roundTripTime ? Math.round(remoteInbound.roundTripTime * 1000) : null
     };
+}
+
+// Why is this connection not working? Say it in plain words.
+function explainVoiceProblem(peerId, peer) {
+
+    const diag = voicePeerDiag.get(peerId) || { candidates: {}, errors: [], problems: [], gatheringDone: false, createdAt: Date.now() };
+    const role = voicePeerRoles.get(peerId) || {};
+    const age = (Date.now() - (diag.createdAt || Date.now())) / 1000;
+    const found = diag.candidates;
+    const tips = [];
+
+    if (peer.signalingState === "have-local-offer" && age > 8) {
+        tips.push("They have not answered yet. Their page may be closed, locked or offline.");
+    }
+
+    if (voiceRelayError) {
+        tips.push("Relay problem: " + voiceRelayError + ".");
+    } else if (!voiceRelayAvailable) {
+        tips.push("No relay server is set up.");
+    } else if (diag.gatheringDone && !found.relay) {
+        const rejected = diag.errors.some(function(e) { return e.code === 401 || e.code === 403; });
+        tips.push(rejected
+            ? "The relay server refused the login. The relay settings on the server need checking."
+            : "Your device could not reach the relay server. Try another network or check your internet.");
+    }
+
+    if (role.resets) { tips.push("The connection was rebuilt " + role.resets + " time(s)."); }
+
+    if (diag.problems.length) { tips.push("Last problem: " + diag.problems[diag.problems.length - 1] + "."); }
+
+    return tips.join(" ");
+}
+
+// The technical facts, for the copied report
+function voiceTechnicalLine(peerId, peer) {
+
+    const diag = voicePeerDiag.get(peerId) || { candidates: {}, errors: [] };
+    const found = diag.candidates;
+
+    return "ice=" + peer.iceConnectionState + " signaling=" + peer.signalingState +
+        " paths(direct/stun/relay)=" + (found.host || 0) + "/" + (found.srflx || 0) + "/" + (found.relay || 0) +
+        (diag.errors.length ? " ice-errors=" + diag.errors.map(function(e) { return e.code + "@" + (e.host || "?"); }).join(",") : "");
 }
 
 function openVoiceInfo() {
@@ -2726,7 +2826,7 @@ function openVoiceInfo() {
                 : (level !== null && level < 0.02
                     ? "Your microphone is on, but I hear nothing from it. Speak, or check your device's microphone."
                     : "Your microphone is on.");
-            summary.textContent = micLine + (voiceRelayAvailable ? "" : " (No relay server is set up, so some networks cannot connect.)");
+            summary.textContent = micLine + (voiceRelayError ? " Relay problem: " + voiceRelayError + "." : (voiceRelayAvailable ? "" : " (No relay server is set up, so some networks cannot connect.)"));
             lines.push(micLine);
 
             const rows = [];
@@ -2744,9 +2844,12 @@ function openVoiceInfo() {
                 let good = false;
 
                 if (info.state !== "connected") {
-                    verdict = info.state === "connecting" || info.state === "new"
-                        ? "Connecting..."
-                        : "Not connected. A network between you is blocking voice chat. Trying again.";
+
+                    const why = explainVoiceProblem(peerId, peer);
+                    const young = info.state === "connecting" || info.state === "new";
+
+                    verdict = (young ? "Connecting..." : "Not connected. Trying again.") + (why ? " " + why : "");
+
                 } else {
                     const hear = info.hearsNow ? "You can hear them." : (theyMuted ? "They are muted, so you hear nothing." : "Connected. You have not heard them speak yet.");
                     const heard = voiceMuted ? "They cannot hear you (you are muted)."
@@ -2756,7 +2859,7 @@ function openVoiceInfo() {
                 }
 
                 rows.push({ name: name, verdict: verdict, route: info.route, good: good, ping: info.roundTrip });
-                lines.push(name + ": " + info.state + (info.route ? " (" + info.route + ")" : "") + " - " + verdict);
+                lines.push(name + ": " + info.state + (info.route ? " (" + info.route + ")" : "") + " - " + verdict + "\n    " + voiceTechnicalLine(peerId, peer));
             }
 
             list.innerHTML = "";
@@ -2790,3 +2893,94 @@ function openVoiceInfo() {
 document.querySelectorAll(".voice-info-btn").forEach(function(button) {
     button.addEventListener("click", openVoiceInfo);
 });
+
+
+// ===============================
+// VOICE SELF-REPAIR
+// ===============================
+// Every few seconds the page asks the server "who is really in voice right now?" and fixes what it finds:
+// a connection to someone who is no longer there is removed, a missing connection is created, and a connection
+// that has been stuck for 20 seconds is rebuilt from scratch. So one lost message can never break voice for good.
+
+function startVoiceReconcile() {
+    stopVoiceReconcile();
+    voiceReconcileTimer = setInterval(reconcileVoicePeers, 6000);
+    voiceReconcileFirst = setTimeout(reconcileVoicePeers, 1500);
+}
+
+function stopVoiceReconcile() {
+    clearInterval(voiceReconcileTimer);
+    clearTimeout(voiceReconcileFirst);
+    voiceReconcileTimer = null;
+    voiceReconcileFirst = null;
+}
+
+function reconcileVoicePeers() {
+
+    if (!voiceJoined || !socket.connected) { return; }
+
+    socket.emit("voice:peers", function(response) {
+
+        if (!response || !response.success || !voiceJoined) { return; }
+
+        myVoiceId = response.self;
+        myVoiceSeq = response.seq;
+
+        const live = new Set(response.peers.map(function(p) { return p.id; }));
+
+        // connections to people who are no longer in voice chat
+        Array.from(voicePeers.keys()).forEach(function(id) {
+            if (!live.has(id)) { closeVoicePeer(id); }
+        });
+
+        const now = Date.now();
+
+        response.peers.forEach(function(player) {
+
+            voicePeerSeq.set(player.id, player.seq);
+
+            // someone is in voice chat and we have no connection to them: create it (the later joiner starts it)
+            if (!voicePeers.has(player.id)) {
+                createVoicePeer(player.id, player.username, myVoiceSeq > player.seq);
+                return;
+            }
+
+            voicePeerUsernames.set(player.id, player.username);
+
+            const peer = voicePeers.get(player.id);
+            const role = voicePeerRoles.get(player.id);
+
+            if (!role) { return; }
+
+            if (peer.connectionState === "connected") {
+                role.stuckSince = 0;
+                return;
+            }
+
+            if (!role.stuckSince) { role.stuckSince = now; return; }
+
+            if (now - role.stuckSince > 20000 && (role.resets || 0) < 6) {
+                hardResetVoicePeer(player.id);
+            }
+        });
+    });
+}
+
+// Throw a stuck connection away and start it again from scratch
+function hardResetVoicePeer(peerId) {
+
+    if (!voiceJoined || !voicePeers.has(peerId)) { return; }
+
+    const previous = voicePeerRoles.get(peerId) || {};
+    const resets = (previous.resets || 0) + 1;
+    const name = voicePeerUsernames.get(peerId) || "";
+    const seq = voicePeerSeq.get(peerId) || 0;
+
+    closeVoicePeer(peerId);
+    createVoicePeer(peerId, name, myVoiceSeq > seq);
+
+    const role = voicePeerRoles.get(peerId);
+    if (role) { role.resets = resets; }
+
+    console.warn("VOICE: rebuilt the connection to", name || peerId, "(attempt " + resets + ")");
+}
